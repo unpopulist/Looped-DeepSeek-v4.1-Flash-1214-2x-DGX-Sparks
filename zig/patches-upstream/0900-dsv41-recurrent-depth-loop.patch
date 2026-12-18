@@ -1,0 +1,1778 @@
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index 434ac36f..70cbf1a4 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1090,4 +1090,161 @@ dsv41_image_merge(const unsigned short* __restrict__ pi, const unsigned short* _
+     for (int j = threadIdx.x; j < n4; j += blockDim.x) d4[j] = s4[j];
+ }
+ 
++// Recurrent-depth loop kernels: entry prep/apply, LoopCD-Hidden, decode unfused shared-expert SwiGLU + add.
++static __device__ __forceinline__ float loop_bf16_to_f32(unsigned short bits) {
++    unsigned int u = ((unsigned int)bits) << 16;
++    return __uint_as_float(u);
++}
++
++static __device__ __forceinline__ unsigned short loop_f32_to_bf16(float x) {
++    return __bfloat16_as_ushort(__float2bfloat16_rn(x));
++}
++
++static __device__ __forceinline__ float loop_block_sum(float v) {
++    __shared__ float warp_sums[8];
++    const int lane = threadIdx.x & 31;
++    const int wid = threadIdx.x >> 5;
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
++    if (lane == 0) warp_sums[wid] = v;
++    __syncthreads();
++    float out = (wid == 0) ? ((lane < 8) ? warp_sums[lane] : 0.0f) : 0.0f;
++    if (wid == 0) {
++#pragma unroll
++        for (int off = 4; off > 0; off >>= 1) out += __shfl_down_sync(0xffffffffu, out, off);
++        if (lane == 0) warp_sums[0] = out;
++    }
++    __syncthreads();
++    const float result = warp_sums[0];
++    __syncthreads();
++    return result;
++}
++
++// One CTA per (token, stream) row: writes pair[row, 0..D] = ns, pair[row, D..2D] = na, shat[row, 0..D] = rms_match(ns, a).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_entry_prep(const unsigned short* __restrict__ anchor, const unsigned short* __restrict__ prior,
++                      float* __restrict__ pair, float* __restrict__ shat, int total_rows, int D, float eps) {
++    const int row = blockIdx.x;
++    if (row >= total_rows) return;
++    const unsigned short* a_row = anchor + (long long)row * D;
++    const unsigned short* s_row = prior + (long long)row * D;
++    float a_sq = 0.0f;
++    float s_sq = 0.0f;
++    for (int d = threadIdx.x; d < D; d += 256) {
++        const float av = loop_bf16_to_f32(a_row[d]);
++        const float sv = loop_bf16_to_f32(s_row[d]);
++        a_sq += av * av;
++        s_sq += sv * sv;
++    }
++    const float a_rms = sqrtf(loop_block_sum(a_sq) / (float)D + eps);
++    const float s_rms = sqrtf(loop_block_sum(s_sq) / (float)D + eps);
++    const float inv_a = 1.0f / a_rms;
++    const float inv_s = 1.0f / s_rms;
++    float* p_ns = pair + (long long)row * (2 * D);
++    float* p_na = p_ns + D;
++    float ns_sq = 0.0f;
++    for (int d = threadIdx.x; d < D; d += 256) {
++        const float ns = loop_bf16_to_f32(s_row[d]) * inv_s;
++        const float na = loop_bf16_to_f32(a_row[d]) * inv_a;
++        p_ns[d] = ns;
++        p_na[d] = na;
++        ns_sq += ns * ns;
++    }
++    const float ns_rms = sqrtf(loop_block_sum(ns_sq) / (float)D + eps);
++    const float match = a_rms / ns_rms;
++    float* sh_row = shat + (long long)row * D;
++    for (int d = threadIdx.x; d < D; d += 256) {
++        sh_row[d] = p_ns[d] * match;
++    }
++}
++
++// Elementwise entry blend (grid-stride): out[t, s, d] = bf16((anchor + tanh(gs[s, d]) * (shat - anchor)) + gm[s, d] * delta).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_entry_apply(const unsigned short* __restrict__ anchor, const float* __restrict__ shat,
++                       const float* __restrict__ gs, const float* __restrict__ gm,
++                       const float* __restrict__ delta, unsigned short* __restrict__ out,
++                       int n, int hc, int D) {
++    const long long total = (long long)n * hc * D;
++    const long long stride = (long long)gridDim.x * blockDim.x;
++    const long long hcd = (long long)hc * D;
++    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += stride) {
++        const int sd = (int)(idx % hcd);
++        const float a = loop_bf16_to_f32(anchor[idx]);
++        const float y = (a + tanhf(gs[sd]) * (shat[idx] - a)) + gm[sd] * delta[idx];
++        out[idx] = loop_f32_to_bf16(y);
++    }
++}
++
++// LoopCD-Hidden: one CTA per (token, stream) row: rms_match(final + omega * (final - ref), final) -> bf16.
++// final_h and out_h may alias (in-place update), so omit __restrict__ on them.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_cd_hidden(const unsigned short* final_h, const unsigned short* __restrict__ ref_h,
++                     unsigned short* out_h, int total_rows, int D, float omega, float eps) {
++    const int row = blockIdx.x;
++    if (row >= total_rows) return;
++    const unsigned short* f_row = final_h + (long long)row * D;
++    const unsigned short* r_row = ref_h + (long long)row * D;
++    unsigned short* o_row = out_h + (long long)row * D;
++    float f_sq = 0.0f;
++    float e_sq = 0.0f;
++    for (int d = threadIdx.x; d < D; d += 256) {
++        const float fv = loop_bf16_to_f32(f_row[d]);
++        const float rv = loop_bf16_to_f32(r_row[d]);
++        const float ev = fv + omega * (fv - rv);
++        f_sq += fv * fv;
++        e_sq += ev * ev;
++    }
++    const float f_rms = sqrtf(loop_block_sum(f_sq) / (float)D + eps);
++    const float e_rms = sqrtf(loop_block_sum(e_sq) / (float)D + eps);
++    const float scale = f_rms / e_rms;
++    for (int d = threadIdx.x; d < D; d += 256) {
++        const float fv = loop_bf16_to_f32(f_row[d]);
++        const float rv = loop_bf16_to_f32(r_row[d]);
++        const float ev = fv + omega * (fv - rv);
++        o_row[d] = loop_f32_to_bf16(ev * scale);
++    }
++}
++
++// Clamped SwiGLU on BF16 tensors (grid-stride, matching pointwise.cu): act = bf16(silu(min(g, limit)) * clamp(u, -limit, limit)).
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_swiglu_bf16(const unsigned short* __restrict__ gate, const unsigned short* __restrict__ up,
++                       unsigned short* __restrict__ act, long long count, float limit) {
++    const long long stride = (long long)gridDim.x * blockDim.x;
++    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < count; idx += stride) {
++        float g = loop_bf16_to_f32(gate[idx]);
++        float u = loop_bf16_to_f32(up[idx]);
++        if (limit > 0.0f) {
++            g = isnan(g) ? g : fminf(g, limit);
++            u = isnan(u) ? u : fminf(fmaxf(u, -limit), limit);
++        }
++        const float s = g / (1.0f + expf(-g));
++        act[idx] = loop_f32_to_bf16(s * u);
++    }
++}
++
++// In-place BF16 += BF16 (or F32 += BF16), grid-stride, for unfused shared expert merge.
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_add_bf16(unsigned short* __restrict__ dst, const unsigned short* __restrict__ src, long long count) {
++    const long long stride = (long long)gridDim.x * blockDim.x;
++    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < count; idx += stride) {
++        dst[idx] = loop_f32_to_bf16(loop_bf16_to_f32(dst[idx]) + loop_bf16_to_f32(src[idx]));
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_add_bf16_to_f32(float* __restrict__ dst, const unsigned short* __restrict__ src, long long count) {
++    const long long stride = (long long)gridDim.x * blockDim.x;
++    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < count; idx += stride) {
++        dst[idx] += loop_bf16_to_f32(src[idx]);
++    }
++}
++
++extern "C" __global__ void __launch_bounds__(256)
++dsv41_loop_f32_to_bf16(const float* __restrict__ src, unsigned short* __restrict__ dst, long long count) {
++    const long long stride = (long long)gridDim.x * blockDim.x;
++    for (long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x; idx < count; idx += stride) {
++        dst[idx] = loop_f32_to_bf16(src[idx]);
++    }
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 724ec17b..38147e7a 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -142,6 +142,13 @@ pub const Options = struct {
+     index_budget: i64 = 256 << 20,
+     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
+     rows: bool = false,
++    /// recurrent-depth loop (TF_DS_LOOP / TF_DS_LOOP_DIR, loop_runtime.zig): 1 = off/stock, 2..3 = looped
++    loop_depth: u8 = 1,
++    loop_core_start: u32 = 24,
++    loop_core_end: u32 = 36,
++    loop_coda_end: u32 = 38,
++    loop_cd_omega: f32 = 0.0,
++    loop_cd_ref_first: bool = false,
+ 
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+@@ -220,6 +227,14 @@ pub const Emitter = struct {
+     /// DSpark selective MoE pruning context (set by dspark_emit.zig around moe.moe): final layer flag & per-slot width
+     ds_moe_final: bool = false,
+     ds_row_stride: i64 = 0,
++    /// Recurrent-depth loop state during emission: pass index (0 = base SWA ring, >=1 = pass-local SWA ring) and LoRA flag.
++    loop_pass: u8 = 0,
++    loop_lora: bool = false,
++
++    pub fn loopLora(e: *Emitter, x: Arg, y: Arg, L: u32, proj: @import("names.zig").Proj, group: u32) !void {
++        if (!e.loop_lora) return;
++        try e.glue("loop_lora", &.{ x, y, .{ .i = L }, .{ .i = @intFromEnum(proj) }, .{ .i = group } });
++    }
+ 
+     pub fn fmt(e: *Emitter, comptime f: []const u8, args: anytype) ![]const u8 {
+         return std.fmt.allocPrint(e.a, f, args);
+@@ -507,6 +522,9 @@ pub const Emitter = struct {
+                     if (pw >= 8 and pw % 2 == 0) pl = .{ sk, 8 };
+                 }
+             }
++            const gs = dense.groupSteps(k2);
++            while (pl[0] > 1 and ((p.k / 16) / (pl[0] * pl[1])) % gs != 0) pl[0] /= 2;
++            if (pl[1] == 8 and ((p.k / 16) / (pl[0] * pl[1])) % gs != 0) pl[1] = 4;
+             s.* = .{ .k = p.k, .n = p.n, .k2 = k2, .sk = pl[0], .wk = pl[1], .out = i, .col = p.col };
+         }
+         const lay = try dense.layout(segs, m);
+@@ -708,42 +726,119 @@ pub const Emitter = struct {
+         return e.windowWith(layers, head, true);
+     }
+ 
++    fn emitLayer(e: *Emitter, L: u32, first_mode: ?moe.Mode, next_layer: ?u32, head_after: bool, mark_layer: bool) !void {
++        if (mark_layer) e.begin = .layer;
++        e.layer_ratio = e.cfg.compressRatio(L);
++        if (e.cfg.isEngram(L)) {
++            if (first_mode == null) try moe.postOnly(e, null);
++            try moe.engram(e, L);
++            try moe.mhc(e, L, "hc_attn", first_mode orelse .site2);
++        } else try moe.mhc(e, L, "hc_attn", first_mode orelse .boundary);
++        try e.attention(L);
++        try e.prefetchF(L);
++        const D: i64 = e.cfg.hidden;
++        try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++        try moe.mhc(e, L, "hc_ffn", .boundary);
++        try moe.moe(e, L);
++        if (next_layer) |nl| {
++            if (!(e.o.l2pf_engram_late and e.cfg.isEngram(nl))) try e.prefetchXDecode(nl);
++        } else if (head_after) {
++            try e.prefetchHead();
++        }
++        // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
++        if (e.o.r1)
++            try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
++        else
++            try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
++        if (e.o.trace) {
++            const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
++            try moe.postOnly(e, y);
++            try e.glue("trace", &.{ y, .{ .i = L } });
++        }
++    }
++
+     pub fn windowWith(e: *Emitter, layers: []const u32, head: bool, embedding: bool) !void {
+         // the window's positions and streams (this rank's embedding rows, their all-sum: the first exchange)
+         try e.glue("positions", &.{ try e.pos(), try e.buf("w.pos64", .{}, .i64, &.{e.n}), try e.buf("w.lo", .{}, .i32, &.{e.n}) });
+         if (embedding) try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden }) });
+         const entry: moe.Mode = if (embedding) .site1 else .site2;
+-        for (layers, 0..) |L, i| {
+-            if (i > 0) e.begin = .layer;
+-            e.layer_ratio = e.cfg.compressRatio(L);
+-            if (e.cfg.isEngram(L)) {
+-                // an Engram block after the first: the last exchange's post alone, Engram, then a site2 collapse
+-                if (i > 0) try moe.postOnly(e, null);
+-                try moe.engram(e, L);
+-                try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .site2);
+-            } else try moe.mhc(e, L, "hc_attn", if (i == 0) entry else .boundary);
+-            try e.attention(L);
+-            try e.prefetchF(L);
+-            const D: i64 = e.cfg.hidden;
+-            try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.attn", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+-            try moe.mhc(e, L, "hc_ffn", .boundary);
+-            try moe.moe(e, L);
+-            if (i + 1 < layers.len) {
+-                if (!(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchXDecode(layers[i + 1]);
+-            } else if (head) {
+-                try e.prefetchHead();
++        const core_idx = if (e.o.loop_depth > 1) std.mem.indexOfScalar(u32, layers, e.o.loop_core_start) else null;
++        var has_core = false;
++        if (core_idx) |ci| {
++            const core_len: usize = e.o.loop_core_end - e.o.loop_core_start;
++            if (ci + core_len <= layers.len) {
++                has_core = true;
++                for (0..core_len) |j| {
++                    if (layers[ci + j] != e.o.loop_core_start + @as(u32, @intCast(j))) {
++                        has_core = false;
++                        break;
++                    }
++                }
+             }
+-            // `r1` (MOE_BF16): down_combine stores the partial as bf16, the exchange takes it as is
+-            if (e.o.r1)
+-                try e.glue("exchange", &.{ try e.buf("L.moe", .{}, .bf16, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) })
+-            else
+-                try e.glue("exchange_f32", &.{ try e.buf("L.moe", .{}, .f32, &.{ e.n, D }), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, e.n, D }) });
+-            if (e.o.trace) {
+-                const y = try e.buf("w.trace", .{}, .bf16, &.{ e.n, 4 * D });
+-                try moe.postOnly(e, y);
+-                try e.glue("trace", &.{ y, .{ .i = L } });
++        }
++        if (e.o.loop_depth > 1 and !has_core) {
++            for (layers) |L| if (L >= e.o.loop_core_start and L < e.o.loop_core_end) return error.UnsupportedLoopLayer;
++        }
++        if (!has_core) {
++            for (layers, 0..) |L, i| {
++                const next_l: ?u32 = if (i + 1 < layers.len) layers[i + 1] else null;
++                try e.emitLayer(L, if (i == 0) entry else null, next_l, head and i + 1 == layers.len, i > 0);
++            }
++            if (head) try moe.finish(e);
++            return;
++        }
++        const D: i64 = e.cfg.hidden;
++        const ci = core_idx.?;
++        const core_len: usize = e.o.loop_core_end - e.o.loop_core_start;
++        const cend = ci + core_len;
++        // 1. Prelude layers before core_start
++        for (layers[0..ci], 0..) |L, i| {
++            try e.emitLayer(L, if (i == 0) entry else null, layers[i + 1], false, i > 0);
++        }
++        // 2. Materialize anchor (post-prelude streams + pre)
++        if (ci > 0) try moe.postOnly(e, null);
++        const anchor_h = try e.buf("w.loop.anchor", .{}, .bf16, &.{ e.n, 4 * D });
++        const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ e.n, 4 });
++        const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ e.n, 4 });
++        try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
++        const cd_pass: ?u8 = if (e.o.loop_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
++        const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ e.n, 4 * D }) else null;
++        // 3. Recurrent core passes 0 .. loop_depth - 1
++        for (0..e.o.loop_depth) |p| {
++            e.loop_pass = @intCast(p);
++            e.loop_lora = (p > 0);
++            if (p > 0) {
++                const pre_p = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ e.n, 4 });
++                try e.glue("loop_entry", &.{ anchor_h, anchor_pre, try e.streams(), pre_p, .{ .i = @intCast(p) } });
++            }
++            for (layers[ci..cend], 0..) |L, j| {
++                const next_l: ?u32 = if (j + 1 < core_len)
++                    layers[ci + j + 1]
++                else if (p + 1 < e.o.loop_depth)
++                    e.o.loop_core_start
++                else if (cend < layers.len)
++                    layers[cend]
++                else
++                    null;
++                const fm: ?moe.Mode = if (j == 0) (if (ci == 0 and p == 0) entry else .site2) else null;
++                try e.emitLayer(L, fm, next_l, head and p + 1 == e.o.loop_depth and cend == layers.len and j + 1 == core_len, ci > 0 or p > 0 or j > 0);
+             }
++            try moe.postOnly(e, null);
++            if (cd_pass) |cp| if (p == cp) {
++                try e.glue("loop_save_cd_ref", &.{ try e.streams(), cd_ref.? });
++            };
++        }
++        e.loop_pass = 0;
++        if (cd_ref) |cr| {
++            try e.glue("loop_cd", &.{ try e.streams(), cr });
++        }
++        // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
++        for (layers[cend..], 0..) |L, k| {
++            e.loop_lora = (L < e.o.loop_coda_end);
++            const next_l: ?u32 = if (cend + k + 1 < layers.len) layers[cend + k + 1] else null;
++            try e.emitLayer(L, if (k == 0) .site2 else null, next_l, head and cend + k + 1 == layers.len, true);
+         }
++        e.loop_lora = false;
+         if (head) try moe.finish(e);
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/block_attn.zig b/zig/src/families/deepseek_v41/block_attn.zig
+index 23ac2f5b..34ffc2c4 100644
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -71,6 +71,9 @@ pub fn pool(e: *Emitter, L: u32, ratio: i64) ![2]Arg {
+         return .{ try e.view(role, .u8, &.{ rows, 576 }, &.{ Pool.row_bytes, 1 }, 0), try e.view(role, .u8, &.{ rows, 8 }, &.{ Pool.row_bytes, 1 }, 576) };
+     };
+     const rows: i64 = if (ratio == 0) 2 * @as(i64, e.cfg.window) else @divFloor(e.o.limit, ratio) + 1;
++    if (ratio == 0 and e.loop_pass > 0) {
++        return .{ try e.buf("s.L{d}.p{d}.swa.v", .{ L, e.loop_pass }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.p{d}.swa.s", .{ L, e.loop_pass }, .u8, &.{ rows, 8 }) };
++    }
+     const kind = if (ratio == 0) "swa" else "comp";
+     return .{ try e.buf("s.L{d}.{s}.v", .{ L, kind }, .u8, &.{ rows, 576 }), try e.buf("s.L{d}.{s}.s", .{ L, kind }, .u8, &.{ rows, 8 }) };
+ }
+@@ -234,10 +237,18 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         fused_n += 1;
+     }
+     if (fused_n > 0) try e.fused("x", ps[0..fused_n]);
++    if (e.loop_lora) {
++        try e.loopLora(x, qa, L, .wq_a, 0);
++        try e.loopLora(x, kv, L, .wkv, 0);
++    }
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kvn = try e.buf("L.kvn", .{}, .bf16, &.{ n, hd });
+-    // `r1` (RMS_FOLD): no launch here; q_norm runs in its consumers' rot_in, kv_norm beside the SWA store
+-    const qnorm: ?Norm = if (e.o.r1) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
++    // `r1` (RMS_FOLD): no launch here unless loop_lora needs materialized qn for wq_b LoRA
++    const fold_qnorm = e.o.r1 and !e.loop_lora;
++    const qnorm: ?Norm = if (fold_qnorm) .{ .w = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), .eps = dec(e.cfg.eps) } else null;
++    if (e.o.r1 and e.loop_lora) {
++        try e.rms(qa, try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}), qn, e.cfg.q_lora);
++    }
+     if (!e.o.r1) try e.triton("_rms2", .{ n, 2, 1 }, &.{
+         .{ .name = "XA", .arg = qa },                                                             .{ .name = "xa_rs", .arg = .{ .i = e.cfg.q_lora } },
+         .{ .name = "WA", .arg = try e.weight("L{d}.attn.q_norm", .{L}, .f32, &.{e.cfg.q_lora}) }, .{ .name = "OA", .arg = qn },
+@@ -292,7 +303,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             const sel = try e.selection(L);
+             try e.glue("iota_vis", &.{ sel[0], sel[1], try e.buf("w.pos64", .{}, .i64, &.{n}), .{ .i = idx_ratio } });
+         } else {
+-            try e.index(L, if (e.o.r1) qa else qn, iw, qnorm);
++            try e.index(L, if (fold_qnorm) qa else qn, iw, qnorm);
+         }
+     }
+     const early: ?Received = if (indexer and e.o.pool != null and e.o.pool.?.split and e.o.pool.?.early and (n <= 16 or e.o.rows))
+@@ -302,7 +313,9 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     e.onMain();
+     // q group: wq_b
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+-    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = if (e.o.r1) qa else qn, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
++    const q_in = if (fold_qnorm) qa else qn;
++    try e.fusedNorm("q", &.{.{ .w = try e.fmt("L{d}.attn.wq_b", .{L}), .x = q_in, .y = q, .k = e.cfg.q_lora, .n = @intCast(H * hd) }}, qnorm);
++    if (e.loop_lora) try e.loopLora(qn, q, L, .wq_b, 0);
+     try e.prefetchO(L);
+     if (!e.o.r1) try e.rope(q, H, hd, hd - 64); // `r1` (ATTN_ROPE): the attention kernel rotates q as it loads it
+     if (indexer) try e.swaStore(L, kv, kvn);
+@@ -349,7 +362,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+     const gk: i64 = @divExact(H * hd, @as(i64, @intCast(g)));
+     const wob_w = try e.fmt("L{d}.attn.wo_b", .{L});
+     const wob_k: i64 = @as(i64, @intCast(g)) * e.cfg.o_lora;
+-    var woa_all_exl3 = e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
++    var woa_all_exl3 = !e.loop_lora and e.o.r1 and e.o.format != .release_fp8 and !e.w.plain(wob_w) and block.Emitter.attnFuseWoaEnabled() and g <= 8 and @rem(H, @as(i64, @intCast(g))) == 0;
+     if (woa_all_exl3) {
+         for (0..g) |i| {
+             const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
+@@ -380,7 +393,7 @@ pub fn attention(e: *Emitter, L: u32) !void {
+         }
+         last.args = more;
+     } else if (e.o.r1_sig) try e.appendLast(&.{ .{ .i = 0 }, .{ .i = 0 } });
+-    if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
++    if (!e.loop_lora and e.o.format != .release_fp8 and !e.w.plain(wob_w)) {
+         const wob_xh = try e.buf("L.wo_b.xh", .{}, .f16, &.{ n, wob_k });
+         var po: [8]Proj = undefined;
+         for (po[0..g], 0..) |*p, i| p.* = .{
+@@ -410,6 +423,14 @@ pub fn attention(e: *Emitter, L: u32) !void {
+             .n = e.cfg.o_lora,
+         };
+         try e.fused("o", po[0..g]);
+-        try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = try e.buf("L.part", .{}, .bf16, &.{ n, D }), .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++        if (e.loop_lora) {
++            for (0..g) |i| {
++                const oay = try e.view(oa.t.role, .bf16, &.{ n, e.cfg.o_lora }, &.{ wob_k, 1 }, @as(i64, @intCast(i)) * e.cfg.o_lora * 2);
++                try e.loopLora(po[i].x, oay, L, .wo_a, @intCast(i));
++            }
++        }
++        const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
++        try e.fused("wo_b", &.{.{ .w = wob_w, .x = oa, .y = part, .k = g * e.cfg.o_lora, .n = @intCast(D) }});
++        if (e.loop_lora) try e.loopLora(oa, part, L, .wo_b, 0);
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index aca6cb8f..fd7126e7 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -178,10 +178,11 @@ pub fn moe(e: *E, L: u32) !void {
+     if (e.o.format == .release_fp8) // the release's MXFP4 / FP8 experts; L.moe in fp32 for exchange_f32 (no r1)
+         return @import("release_moe.zig").body(e, L, n, try e.buf("w.out", .{}, .bf16, &.{ n, D }), "bias", try e.buf("L.moe", .{}, .f32, &.{ n, D }));
+     const backbone = e.cfg.isBackbone(L);
++    const unfuse_sh = backbone and e.loop_lora and e.cfg.shared_experts > 0;
+     // the router folds kit rounding + grouping into its tail when no prune follows; with `r1` it folds the prune too
+     const fold = !backbone or e.o.expert_topp == null or e.o.r1;
+     const ex = e.cfg.expertsOf(L);
+-    const slots: i64 = ex.topk + 1;
++    const slots: i64 = if (unfuse_sh) ex.topk else ex.topk + 1;
+     const Et: i64 = ex.count + 1;
+     const I: i64 = (try @import("partition.zig").expertShare(e.cfg, e.o.rank, e.o.world)).len;
+     const P = n * slots;
+@@ -306,6 +307,7 @@ pub fn moe(e: *E, L: u32) !void {
+             .{ .i = 2 }, .{ .i = 8 }, .{ .i = 1 },  .{ .i = dn[0] }, .{ .i = dn[1] }, pick,        svh_d,       y,
+             cw,          out,         .{ .i = Et }, ticket,
+         });
++        if (unfuse_sh) try unfusedShared(e, L, x, out, I, D, limit);
+         return;
+     }
+     try e.ext("tf_dsv41_x3ld_v1.grouped", &.{
+@@ -344,6 +346,28 @@ pub fn moe(e: *E, L: u32) !void {
+         .{ .i = D },     .{ .i = 1 },
+         .{ .i = slots }, .{ .i = Et },
+     });
++    if (unfuse_sh) try unfusedShared(e, L, x, out, I, D, limit);
++}
++
++fn unfusedShared(e: *E, L: u32, x: Arg, out: Arg, I: i64, D: i64, limit: Arg) !void {
++    const n = e.n;
++    const sh_g = try e.buf("L.sh.g", .{}, .bf16, &.{ n, I });
++    const sh_u = try e.buf("L.sh.u", .{}, .bf16, &.{ n, I });
++    const sh_act = try e.buf("L.sh.act", .{}, .bf16, &.{ n, I });
++    const sh_y = try e.buf("L.sh.y", .{}, .bf16, &.{ n, D });
++    const sh_w1 = try e.fmt("L{d}.moe.shared.0.w1", .{L});
++    const sh_w3 = try e.fmt("L{d}.moe.shared.0.w3", .{L});
++    const sh_w2 = try e.fmt("L{d}.moe.shared.0.w2", .{L});
++    try e.fused("sh_gu", &.{
++        .{ .w = sh_w1, .x = x, .y = sh_g, .k = @intCast(D), .n = @intCast(I) },
++        .{ .w = sh_w3, .x = x, .y = sh_u, .k = @intCast(D), .n = @intCast(I) },
++    });
++    try e.loopLora(x, sh_g, L, .shared_w1, 0);
++    try e.loopLora(x, sh_u, L, .shared_w3, 0);
++    try e.glue("loop_swiglu_bf16", &.{ sh_g, sh_u, sh_act, limit });
++    try e.fused("sh_d", &.{.{ .w = sh_w2, .x = sh_act, .y = sh_y, .k = @intCast(I), .n = @intCast(D) }});
++    try e.loopLora(sh_act, sh_y, L, .shared_w2, 0);
++    try e.glue(if (e.o.r1) "loop_add_bf16" else "loop_add_bf16_to_f32", &.{ out, sh_y });
+ }
+ 
+ /// Engram (layers 1 and 14), before the layer's first mHC site: wkv over the hashed rows, gated fusion into streams.
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index e4c1cbd5..488fb91c 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -305,6 +305,42 @@ pub const Seg = struct {
+         return e.buf("{s}.recv." ++ which, .{if (s.short) "w" else "L"}, .bf16, &.{ e.o.world, e.n, e.cfg.hidden });
+     }
+ 
++    fn runLayer(s: *Seg, L: u32, first_mode: ?moe.Mode, skip_site: bool, mark_layer: bool, next_layer: ?u32, encoder_end: bool) !bool {
++        const e = s.e;
++        const n = e.n;
++        const D: i64 = e.cfg.hidden;
++        if (mark_layer) e.begin = .layer;
++        if (mark_layer) if (e.marks) |m| try m.append(e.a, e.out.items.len);
++        e.layer_ratio = e.cfg.compressRatio(L);
++        if (skip_site) {
++            // entered (forward._layers): the first block's attention site is the stash's
++        } else if (first_mode != null or e.cfg.isEngram(L)) {
++            if (first_mode == null) try s.postOnly(try e.streams());
++            if (e.cfg.isEngram(L)) try s.engram(L);
++            try s.site(L, "hc_attn", first_mode orelse .site2);
++        } else try s.site(L, "hc_attn", .boundary);
++        if (encoder_end) {
++            try s.encoderEnd(L);
++            return true;
++        }
++        try s.attention(L);
++        if (s.short) try e.prefetchF(L);
++        if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
++        s.sent_attn = false;
++        if (e.marks) |m| try m.append(e.a, e.out.items.len);
++        try s.site(L, "hc_ffn", .boundary);
++        try s.moeBlock(L);
++        if (s.short) if (next_layer) |nl| if (!(e.o.l2pf_engram_late and e.cfg.isEngram(nl))) try e.prefetchX(nl);
++        if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
++        s.sent_moe = false;
++        if (e.o.trace) {
++            const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
++            try s.postOnly(y);
++            try e.glue("trace", &.{ y, .{ .i = L } });
++        }
++        return false;
++    }
++
+     pub fn run(s: *Seg, layers: []const u32, head: bool) !void {
+         const e = s.e;
+         const n = e.n;
+@@ -330,37 +366,81 @@ pub const Seg = struct {
+             try e.glue("positions", &.{ try pos(e), try e.buf("w.pos64", .{}, .i64, &.{n}), try e.buf("w.lo", .{}, .i32, &.{n}) });
+             try e.glue("embed", &.{ try e.streams(), try e.buf("w.recv.moe", .{}, .bf16, &.{ e.o.world, n, D }) });
+         }
+-        for (layers, 0..) |L, i| {
+-            if (i > 0) e.begin = .layer;
+-            // TF_DSV41_PF_TBO: a layer's attention part starts here (the first's at the program's first call)
+-            if (i > 0) if (e.marks) |m| try m.append(e.a, e.out.items.len);
+-            e.layer_ratio = e.cfg.compressRatio(L);
+-            if (s.part == .decoder and i == 0) {
+-                // entered (forward._layers): the first block's attention site is the stash's
+-            } else if (i == 0 or e.cfg.isEngram(L)) {
+-                // the run's first block, or an Engram block: post alone, Engram, then a site collapsing with the pre
+-                if (i > 0) try s.postOnly(try e.streams());
+-                if (e.cfg.isEngram(L)) try s.engram(L);
+-                try s.site(L, "hc_attn", if (i == 0) .site1 else .site2);
+-            } else try s.site(L, "hc_attn", .boundary);
+-            // CED's encoder pass stops at the decoder's first layer once its site and compressor ran (`upto`)
+-            if (s.part == .encoder and i + 1 == layers.len) return s.encoderEnd(L);
+-            try s.attention(L);
+-            if (s.short) try e.prefetchF(L);
+-            // TF_DSV41_PF_OVERLAP: the partial went out a piece at a time behind its producer
+-            if (!s.sent_attn) try e.glue("exchange", &.{ try e.buf("L.part", .{}, .bf16, &.{ n, D }), try s.recv("attn") });
+-            s.sent_attn = false;
+-            if (e.marks) |m| try m.append(e.a, e.out.items.len); // its MoE part
+-            try s.site(L, "hc_ffn", .boundary);
+-            try s.moeBlock(L);
+-            if (s.short and i + 1 < layers.len and !(e.o.l2pf_engram_late and e.cfg.isEngram(layers[i + 1]))) try e.prefetchX(layers[i + 1]);
+-            if (!s.sent_moe) try e.glue("exchange", &.{ try e.buf("L.moe16", .{}, .bf16, &.{ n, D }), try s.recv("moe") });
+-            s.sent_moe = false;
+-            if (e.o.trace) {
+-                const y = try e.buf("w.trace", .{}, .bf16, &.{ n, 4 * D });
+-                try s.postOnly(y);
+-                try e.glue("trace", &.{ y, .{ .i = L } });
++        const core_idx = if (e.o.loop_depth > 1 and s.part != .encoder) std.mem.indexOfScalar(u32, layers, e.o.loop_core_start) else null;
++        var has_core = false;
++        if (core_idx) |ci| {
++            const core_len: usize = e.o.loop_core_end - e.o.loop_core_start;
++            if (ci + core_len <= layers.len) {
++                has_core = true;
++                for (0..core_len) |j| {
++                    if (layers[ci + j] != e.o.loop_core_start + @as(u32, @intCast(j))) {
++                        has_core = false;
++                        break;
++                    }
++                }
++            }
++        }
++        if (e.o.loop_depth > 1 and s.part != .encoder and !has_core) {
++            for (layers) |L| if (L >= e.o.loop_core_start and L < e.o.loop_core_end) return error.UnsupportedLoopLayer;
++        }
++        if (!has_core) {
++            for (layers, 0..) |L, i| {
++                const next_l: ?u32 = if (i + 1 < layers.len) layers[i + 1] else null;
++                if (try s.runLayer(L, if (i == 0 and s.part != .decoder) .site1 else null, s.part == .decoder and i == 0, i > 0, next_l, s.part == .encoder and i + 1 == layers.len)) return;
++            }
++        } else {
++            const ci = core_idx.?;
++            const core_len: usize = e.o.loop_core_end - e.o.loop_core_start;
++            const cend = ci + core_len;
++            // 1. Prelude layers before core_start
++            for (layers[0..ci], 0..) |L, i| {
++                _ = try s.runLayer(L, if (i == 0 and s.part != .decoder) .site1 else null, s.part == .decoder and i == 0, i > 0, layers[i + 1], false);
++            }
++            // 2. Materialize anchor (post-prelude streams + pre)
++            if (ci > 0) try s.postOnly(try e.streams());
++            const anchor_h = try e.buf("w.loop.anchor", .{}, .bf16, &.{ n, 4 * D });
++            const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, 4 });
++            const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, 4 });
++            try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
++            const cd_pass: ?u8 = if (e.o.loop_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
++            const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ n, 4 * D }) else null;
++            // 3. Recurrent core passes 0 .. loop_depth - 1
++            for (0..e.o.loop_depth) |p| {
++                e.loop_pass = @intCast(p);
++                e.loop_lora = (p > 0);
++                if (p > 0) {
++                    const pre_p = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, 4 });
++                    try e.glue("loop_entry", &.{ anchor_h, anchor_pre, try e.streams(), pre_p, .{ .i = @intCast(p) } });
++                }
++                for (layers[ci..cend], 0..) |L, j| {
++                    const next_l: ?u32 = if (j + 1 < core_len)
++                        layers[ci + j + 1]
++                    else if (p + 1 < e.o.loop_depth)
++                        e.o.loop_core_start
++                    else if (cend < layers.len)
++                        layers[cend]
++                    else
++                        null;
++                    const skip = s.part == .decoder and ci == 0 and p == 0 and j == 0;
++                    const fm: ?moe.Mode = if (j == 0 and !skip) (if (ci == 0 and p == 0) .site1 else .site2) else null;
++                    _ = try s.runLayer(L, fm, skip, ci > 0 or p > 0 or j > 0, next_l, false);
++                }
++                try s.postOnly(try e.streams());
++                if (cd_pass) |cp| if (p == cp) {
++                    try e.glue("loop_save_cd_ref", &.{ try e.streams(), cd_ref.? });
++                };
++            }
++            e.loop_pass = 0;
++            if (cd_ref) |cr| {
++                try e.glue("loop_cd", &.{ try e.streams(), cr });
++            }
++            // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
++            for (layers[cend..], 0..) |L, k| {
++                e.loop_lora = (L < e.o.loop_coda_end);
++                const next_l: ?u32 = if (cend + k + 1 < layers.len) layers[cend + k + 1] else null;
++                _ = try s.runLayer(L, if (k == 0) .site2 else null, false, true, next_l, false);
+             }
++            e.loop_lora = false;
+         }
+         if (head)
+             try s.final()
+diff --git a/zig/src/families/deepseek_v41/block_prefill_attn.zig b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+index d6731fcc..43cedfa8 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -51,6 +51,9 @@ pub fn swa(s: *Seg, L: u32) ![2]Arg {
+ 
+ fn slotRing(e: *E, L: u32) ![2]Arg {
+     const r = 2 * @as(i64, e.cfg.window);
++    if (e.loop_pass > 0) {
++        return .{ try e.buf("s.L{d}.p{d}.swa.v", .{ L, e.loop_pass }, .u8, &.{ r, 576 }), try e.buf("s.L{d}.p{d}.swa.s", .{ L, e.loop_pass }, .u8, &.{ r, 8 }) };
++    }
+     return .{ try e.buf("s.L{d}.swa.v", .{L}, .u8, &.{ r, 576 }), try e.buf("s.L{d}.swa.s", .{L}, .u8, &.{ r, 8 }) };
+ }
+ 
+@@ -185,7 +188,9 @@ pub fn attention(s: *Seg, L: u32) !void {
+     const qa = try e.buf("L.qa", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kva = try e.buf("L.kva", .{}, .bf16, &.{ n, hd });
+     try s.proj(try e.fmt("L{d}.attn.wq_a", .{L}), .lanes, x, D, e.cfg.q_lora, qa);
++    if (e.loop_lora) try e.loopLora(x, qa, L, .wq_a, 0);
+     try s.proj(try e.fmt("L{d}.attn.wkv", .{L}), .lanes, x, D, hd, kva);
++    if (e.loop_lora) try e.loopLora(x, kva, L, .wkv, 0);
+     const cproj: Arg = if (own_kv) try s.compProj(L) else undefined;
+     const qn = try e.buf("L.qn", .{}, .bf16, &.{ n, e.cfg.q_lora });
+     const kv = try e.buf("L.kv", .{}, .bf16, &.{ n, hd });
+@@ -202,6 +207,7 @@ pub fn attention(s: *Seg, L: u32) !void {
+     });
+     const q = try e.buf("L.q", .{}, .bf16, &.{ n, H * hd });
+     try s.proj(try e.fmt("L{d}.attn.wq_b", .{L}), .lanes, qn, e.cfg.q_lora, H * hd, q);
++    if (e.loop_lora) try e.loopLora(qn, q, L, .wq_b, 0);
+     const qi = try e.buf("L.qi", .{}, .bf16, &.{ n, IH * ID });
+     if (indexer) try s.proj(try e.fmt("L{d}.attn.ix_wq_b", .{L}), .lanes, qn, e.cfg.q_lora, IH * ID, qi);
+     if (s.short) try e.prefetchO(L);
+@@ -246,9 +252,18 @@ pub fn attention(s: *Seg, L: u32) !void {
+         while (g < groups) : (g += 1) {
+             var zg = z;
+             zg.offset = g * ol * 2;
+-            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2), gk, ol, zg);
++            const ox = try e.view(o.t.role, .bf16, &.{ n, gk }, &.{ gk, 1 }, g * n * gk * 2);
++            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, ox, gk, ol, zg);
++            if (e.loop_lora) {
++                const zy = try e.view(z.role, .bf16, &.{ n, ol }, &.{ z.stride, 1 }, zg.offset);
++                try e.loopLora(ox, zy, L, .wo_a, @intCast(g));
++            }
+         }
+-        return s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol }), groups * ol, D, try e.buf("L.part", .{}, .bf16, &.{ n, D }));
++        const part_out = try e.buf("L.part", .{}, .bf16, &.{ n, D });
++        const z_in = try e.buf("L.z", .{}, .bf16, &.{ n, groups * ol });
++        try s.proj(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, z_in, groups * ol, D, part_out);
++        if (e.loop_lora) try e.loopLora(z_in, part_out, L, .wo_b, 0);
++        return;
+     }
+     // TF_DSV41_PF_OVERLAP: wo_a / wo_b a row piece at a time (row-independent), each partial sent behind the next
+     const part = try e.buf("L.part", .{}, .bf16, &.{ n, D });
+@@ -264,9 +279,17 @@ pub fn attention(s: *Seg, L: u32) !void {
+         while (g < groups) : (g += 1) {
+             var zg = z;
+             zg.offset = g * ol * 2 + r[0] * groups * ol * 2;
+-            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r[0]) * gk * 2), gk, ol, zg);
++            const ox = try e.view(o.t.role, .bf16, &.{ m, gk }, &.{ gk, 1 }, (g * n + r[0]) * gk * 2);
++            try s.matmul(try e.fmt("L{d}.attn.wo_a.{d}", .{ L, g }), .lanes, ox, gk, ol, zg);
++            if (e.loop_lora) {
++                const zy = try e.view(z.role, .bf16, &.{ m, ol }, &.{ z.stride, 1 }, zg.offset);
++                try e.loopLora(ox, zy, L, .wo_a, @intCast(g));
++            }
+         }
+-        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, try rowsOf(e, zall, .bf16, r[0], m, groups * ol), groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r[0] * D * 2 });
++        const z_row = try rowsOf(e, zall, .bf16, r[0], m, groups * ol);
++        const p_row = try rowsOf(e, part, .bf16, r[0], m, D);
++        try s.matmul(try e.fmt("L{d}.attn.wo_b", .{L}), .lanes, z_row, groups * ol, D, .{ .role = part.t.role, .dt = .bf16, .stride = D, .offset = r[0] * D * 2 });
++        if (e.loop_lora) try e.loopLora(z_row, p_row, L, .wo_b, 0);
+         e.n = n;
+         try s.sendPiece(part, gath, r[0], m, p, k);
+     }
+diff --git a/zig/src/families/deepseek_v41/block_prefill_moe.zig b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+index 7efbff44..313102e5 100644
+--- a/zig/src/families/deepseek_v41/block_prefill_moe.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_moe.zig
+@@ -114,7 +114,7 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         .{ .i = 2 },
+     });
+     const ticket = try e.buf("L.gm.ticket", .{}, .i32, &.{2 * gm_widths});
+-    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ticket});
++    try e.glue(if (again) "gm_ticket_again" else "gm_ticket", &.{ ticket, .{ .i = L } });
+     const tmax = @divFloor(P, gm_bm) + Et + 1;
+     const lim: f64 = E.dec(e.cfg.swiglu_limit);
+     // TF_DSV41_GM_V2 (gm2pf.zig): x3gm._run_v2's gm2_kernel launches in place of the loop below
+@@ -180,9 +180,12 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+             const ar = try rowsOf(e, act, .f32, r[0], m, I);
+             const yr = try rowsOf(e, sy, .f32, r[0], m, D);
+             try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, xr, D, I, gr);
++            if (e.loop_lora) try e.loopLora(xr, gr, L, .shared_w1, 0);
+             try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, xr, D, I, ur);
++            if (e.loop_lora) try e.loopLora(xr, ur, L, .shared_w3, 0);
+             try e.glue("swiglu", &.{ gr, ur, ar, .{ .f = lim } });
+             try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, ar, I, D, yr);
++            if (e.loop_lora) try e.loopLora(ar, yr, L, .shared_w2, 0);
+             if (routed) |rbuf| {
+                 try finishMoeOutput(e, try rowsOf(e, rbuf, .f32, r[0], m, D), y, w6, yr, try rowsOf(e, part, .bf16, r[0], m, D), m, D, topk);
+             } else {
+@@ -211,9 +214,12 @@ pub fn moeRows(s: *Seg, L: u32, n: i64, x: Arg, comptime bias: []const u8, part:
+         const act = try e.buf("L.sh.act", .{}, .f32, &.{ n, I });
+         const sy = try e.buf("L.sh.y", .{}, .f32, &.{ n, D });
+         try s.proj(try e.fmt("{s}.w1", .{sh}), .stored, x, D, I, g);
++        if (e.loop_lora) try e.loopLora(x, g, L, .shared_w1, 0);
+         try s.proj(try e.fmt("{s}.w3", .{sh}), .stored, x, D, I, u);
++        if (e.loop_lora) try e.loopLora(x, u, L, .shared_w3, 0);
+         try e.glue("swiglu", &.{ g, u, act, .{ .f = lim } });
+         try s.proj(try e.fmt("{s}.w2", .{sh}), .stored, act, I, D, sy);
++        if (e.loop_lora) try e.loopLora(act, sy, L, .shared_w2, 0);
+         try finishMoeOutput(e, routed, y, w6, sy, part, n, D, topk);
+     } else try e.glue("moe_sum", &.{ routed.?, part });
+ }
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d1d7c534..8a053de6 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -352,6 +352,17 @@ pub const Model = struct {
+             m.f.opts.rope_rows = c + 2048;
+         }
+         try @import("serve_knobs_apply.zig").apply(&m.f, a, io, m.tcfg.rank);
++        const loop_env = try @import("loop_runtime.zig").EnvConfig.fromEnv();
++        if (loop_env.enabled()) {
++            const rt = try @import("loop_runtime.zig").Runtime.open(gpa, io, &m.driver, m.stream, &m.kernels, &m.cfg, m.tcfg.rank, world, loop_env);
++            m.f.loop = rt;
++            m.f.opts.loop_depth = loop_env.depth;
++            m.f.opts.loop_core_start = rt.core_start;
++            m.f.opts.loop_core_end = rt.core_end;
++            m.f.opts.loop_coda_end = rt.coda_end;
++            m.f.opts.loop_cd_omega = loop_env.cd_omega;
++            m.f.opts.loop_cd_ref_first = loop_env.cd_ref_first;
++        }
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index cf820207..b214ec48 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -47,10 +47,10 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
+ test "DeepSeek strict env: the shared table holds every runtime setting in its family scope" {
+     var counts: [4]usize = @splat(0);
+     for (e.rules) |r| if (r.scope == .dsv41) {
+-        try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
++        try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_DS_LOOP_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 124, 75, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 125, 75, 45, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index bfbd0bf8..033df25c 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -135,6 +135,8 @@ pub const Forward = struct {
+     multi: ?*ft.Multi = null,
+     /// the keyed sampler (sampling_gpu.zig): a follower runs rank 0's sampled choices too (their gathers pair up)
+     sampler: ?Sampler = null,
++    /// recurrent-depth loop adapter runtime (TF_DS_LOOP_DIR / TF_DS_LOOP, loop_runtime.zig)
++    loop: ?*@import("loop_runtime.zig").Runtime = null,
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+@@ -183,6 +185,10 @@ pub const Forward = struct {
+         if (f.send) |*b| b.free();
+         if (f.gathered) |*b| b.free();
+         if (f.prefill_state != null) hooks.set.prefill.?.deinit(f);
++        if (f.loop) |lp| {
++            lp.deinit();
++            f.loop = null;
++        }
+         f.calib_marks.deinit(f.gpa);
+         f.logprobs.deinit(f.gpa);
+         if (f.gate) |x| hooks.set.gate.?.close(x);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 7270934a..a2473a27 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -176,5 +176,57 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         if (g) |gr| return f.engramGathered(gr, r, c);
+         return f.engramRows(r, c);
+     }
++    if (std.mem.startsWith(u8, step, "loop_")) {
++        const x = c.args;
++        if (std.mem.eql(u8, step, "loop_swiglu_bf16")) {
++            const gate = x[0].arg.t;
++            return k.loopSwigluBf16(try r.tensorAddr(gate), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), numel(gate), @floatCast(x[3].arg.f));
++        }
++        if (std.mem.eql(u8, step, "loop_add_bf16")) {
++            const dst = x[0].arg.t;
++            return k.loopAddBf16(try r.tensorAddr(dst), try r.tensorAddr(x[1].arg.t), numel(dst));
++        }
++        if (std.mem.eql(u8, step, "loop_add_bf16_to_f32")) {
++            const dst = x[0].arg.t;
++            return k.loopAddBf16ToF32(try r.tensorAddr(dst), try r.tensorAddr(x[1].arg.t), numel(dst));
++        }
++        const lp = f.loop orelse return error.GlueNotBuilt;
++        if (std.mem.eql(u8, step, "loop_save_anchor")) {
++            const st = x[0].arg.t;
++            return lp.saveAnchor(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t), @intCast(st.shape[0]));
++        }
++        if (std.mem.eql(u8, step, "loop_save_cd_ref")) {
++            const st = x[0].arg.t;
++            return lp.saveCdRef(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]));
++        }
++        if (std.mem.eql(u8, step, "loop_entry")) {
++            const st = x[2].arg.t;
++            return lp.applyEntry(r, try r.tensorAddr(x[0].arg.t), try r.tensorAddr(x[1].arg.t), try r.tensorAddr(st), try r.tensorAddr(x[3].arg.t), @intCast(st.shape[0]), @intCast(x[4].arg.i));
++        }
++        if (std.mem.eql(u8, step, "loop_cd")) {
++            const st = x[0].arg.t;
++            return lp.applyCd(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]));
++        }
++        if (std.mem.eql(u8, step, "loop_lora")) {
++            const xt = x[0].arg.t;
++            const yt = x[1].arg.t;
++            const layer: u32 = @intCast(x[2].arg.i);
++            const proj: @import("names.zig").Proj = @enumFromInt(@as(u8, @intCast(x[3].arg.i)));
++            const group: u32 = @intCast(x[4].arg.i);
++            return lp.applyLora(
++                r,
++                layer,
++                proj,
++                group,
++                try r.tensorAddr(xt),
++                @intCast(xt.stride[0]),
++                xt.dt == .f32,
++                try r.tensorAddr(yt),
++                @intCast(yt.stride[0]),
++                yt.dt == .f32,
++                @intCast(xt.shape[0]),
++            );
++        }
++    }
+     return glueMissing(step);
+ }
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_glue.zig b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+index 6fa30b62..98d7f7be 100644
+--- a/zig/src/families/deepseek_v41/forward_prefill_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_prefill_glue.zig
+@@ -236,9 +236,13 @@ pub fn glueOne(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!v
+         return k.gmPicks(try r.tensorAddr(pick), try r.tensorAddr(x[1].arg.t), dim(pick, 1), dim(x[2].arg.t, 1), dim(pick, 0), try r.tensorAddr(x[2].arg.t), try r.tensorAddr(x[3].arg.t));
+     }
+     if (eql(u8, step, "gm_ticket")) {
+-        // a layer's MoE starts here: the layer gm_plan's K2 tables are of
+-        if (st.moe >= st.layers.len) return error.BadGlue;
+-        st.layer = st.layers[st.moe];
++        // a layer's MoE starts here: explicit layer arg when present (looped passes), else sequential st.layers[st.moe]
++        if (x.len >= 2) {
++            st.layer = @intCast(x[1].arg.i);
++        } else {
++            if (st.moe >= st.layers.len) return error.BadGlue;
++            st.layer = st.layers[st.moe];
++        }
+         st.moe += 1;
+         return zero(r, try r.tensorAddr(x[0].arg.t), bytesOf(x[0].arg.t));
+     }
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index 19fa7866..6d2ee0fe 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -591,3 +591,90 @@ pub fn iotaVis(o: Ops, sel: u64, cnt: u64, pos64: u64, rows: usize, K: usize, ra
+     a.add(@as(c_int, @intCast(ratio)));
+     try o.go(f, .{ rows, 1, 1 }, 256, 0, null, &a);
+ }
++
++pub fn loopEntryPrep(o: Ops, anchor: u64, prior: u64, pair: u64, shat: u64, total_rows: usize, D: usize, eps: f32) !void {
++    const f = o.f.loop_entry_prep orelse return error.Unsupported;
++    if (total_rows == 0) return;
++    var a: cuda.Args = .{};
++    a.add(anchor);
++    a.add(prior);
++    a.add(pair);
++    a.add(shat);
++    a.add(@as(c_int, @intCast(total_rows)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(eps);
++    try o.go(f, .{ total_rows, 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopEntryApply(o: Ops, anchor: u64, shat: u64, gs: u64, gm: u64, delta: u64, out: u64, n: usize, hc: usize, D: usize) !void {
++    const f = o.f.loop_entry_apply orelse return error.Unsupported;
++    const total: u64 = @as(u64, n) * hc * D;
++    if (total == 0) return;
++    var a: cuda.Args = .{};
++    a.add(anchor);
++    a.add(shat);
++    a.add(gs);
++    a.add(gm);
++    a.add(delta);
++    a.add(out);
++    a.add(@as(c_int, @intCast(n)));
++    a.add(@as(c_int, @intCast(hc)));
++    a.add(@as(c_int, @intCast(D)));
++    try o.go(f, .{ glue.grid(total), 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopCdHidden(o: Ops, final_h: u64, ref_h: u64, out_h: u64, total_rows: usize, D: usize, omega: f32, eps: f32) !void {
++    const f = o.f.loop_cd_hidden orelse return error.Unsupported;
++    if (total_rows == 0) return;
++    var a: cuda.Args = .{};
++    a.add(final_h);
++    a.add(ref_h);
++    a.add(out_h);
++    a.add(@as(c_int, @intCast(total_rows)));
++    a.add(@as(c_int, @intCast(D)));
++    a.add(omega);
++    a.add(eps);
++    try o.go(f, .{ total_rows, 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopSwigluBf16(o: Ops, gate: u64, up: u64, act: u64, count: usize, limit: f32) !void {
++    const f = o.f.loop_swiglu_bf16 orelse return error.Unsupported;
++    if (count == 0) return;
++    var a: cuda.Args = .{};
++    a.add(gate);
++    a.add(up);
++    a.add(act);
++    a.add(@as(i64, @intCast(count)));
++    a.add(limit);
++    try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopAddBf16(o: Ops, dst: u64, src: u64, count: usize) !void {
++    const f = o.f.loop_add_bf16 orelse return error.Unsupported;
++    if (count == 0) return;
++    var a: cuda.Args = .{};
++    a.add(dst);
++    a.add(src);
++    a.add(@as(i64, @intCast(count)));
++    try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopAddBf16ToF32(o: Ops, dst: u64, src: u64, count: usize) !void {
++    const f = o.f.loop_add_bf16_to_f32 orelse return error.Unsupported;
++    if (count == 0) return;
++    var a: cuda.Args = .{};
++    a.add(dst);
++    a.add(src);
++    a.add(@as(i64, @intCast(count)));
++    try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
++}
++
++pub fn loopF32ToBf16(o: Ops, src: u64, dst: u64, count: usize) !void {
++    const f = o.f.loop_f32_to_bf16 orelse return error.Unsupported;
++    if (count == 0) return;
++    var a: cuda.Args = .{};
++    a.add(src);
++    a.add(dst);
++    a.add(@as(i64, @intCast(count)));
++    try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 73c3de5e..4b37666e 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -86,6 +86,14 @@ pub const Functions = struct {
+     vs_choose: ?cuda.Function = null,
+     /// glue.cu's short-context exact visible-prefix selection (0050: TF_DSV41_SHORT_IDX_SKIP); optional
+     iota_vis: ?cuda.Function = null,
++    /// glue.cu's recurrent-depth loop kernels; optional in fatbins built before loop support
++    loop_entry_prep: ?cuda.Function = null,
++    loop_entry_apply: ?cuda.Function = null,
++    loop_cd_hidden: ?cuda.Function = null,
++    loop_swiglu_bf16: ?cuda.Function = null,
++    loop_add_bf16: ?cuda.Function = null,
++    loop_add_bf16_to_f32: ?cuda.Function = null,
++    loop_f32_to_bf16: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+ 
+     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
+@@ -181,6 +189,13 @@ pub const Functions = struct {
+         f.ds_accept_rows = m_glue.function(glue.ds_accept_rows_sym) catch null;
+         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
+         f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
++        f.loop_entry_prep = m_glue.function("dsv41_loop_entry_prep") catch null;
++        f.loop_entry_apply = m_glue.function("dsv41_loop_entry_apply") catch null;
++        f.loop_cd_hidden = m_glue.function("dsv41_loop_cd_hidden") catch null;
++        f.loop_swiglu_bf16 = m_glue.function("dsv41_loop_swiglu_bf16") catch null;
++        f.loop_add_bf16 = m_glue.function("dsv41_loop_add_bf16") catch null;
++        f.loop_add_bf16_to_f32 = m_glue.function("dsv41_loop_add_bf16_to_f32") catch null;
++        f.loop_f32_to_bf16 = m_glue.function("dsv41_loop_f32_to_bf16") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         return f;
+@@ -863,6 +878,13 @@ pub const Ops = struct {
+     pub const pickMerge = glue_ops.pickMerge;
+     pub const carry = glue_ops.carry;
+     pub const iotaVis = glue_ops.iotaVis;
++    pub const loopEntryPrep = glue_ops.loopEntryPrep;
++    pub const loopEntryApply = glue_ops.loopEntryApply;
++    pub const loopCdHidden = glue_ops.loopCdHidden;
++    pub const loopSwigluBf16 = glue_ops.loopSwigluBf16;
++    pub const loopAddBf16 = glue_ops.loopAddBf16;
++    pub const loopAddBf16ToF32 = glue_ops.loopAddBf16ToF32;
++    pub const loopF32ToBf16 = glue_ops.loopF32ToBf16;
+     pub const dsCompactFinal = glue_ops.dsCompactFinal;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+diff --git a/zig/src/families/deepseek_v41/loop_adapter.zig b/zig/src/families/deepseek_v41/loop_adapter.zig
+index 905e0901..2f8c4a67 100644
+--- a/zig/src/families/deepseek_v41/loop_adapter.zig
++++ b/zig/src/families/deepseek_v41/loop_adapter.zig
+@@ -36,7 +36,7 @@ const Region = struct {
+ const Manifest = struct {
+     format: []const u8,
+     core: [2]u32,
+-    coda: [4]u32,
++    coda: []const u32,
+     passes: u32,
+     entry_rank: u32,
+     hidden: u32,
+@@ -45,17 +45,21 @@ const Manifest = struct {
+     lora_scale: f32,
+     lora_round: []const u8,
+     control: bool,
++    delta_rms_match: bool = false,
+     zero_gates: struct { p1: bool, p2: bool },
+     entry_sha256: []const u8,
+     adapters: struct { core: Region, coda: Region },
+ 
+     fn check(m: Manifest, cfg: *const Config) !void {
+         if (!std.mem.eql(u8, m.format, "sushi-dsv41-loop-v1") or !std.mem.eql(u8, m.lora_round, "trainer") or
+-            !std.mem.eql(u32, &m.core, &.{ core_start, core_end }) or !std.mem.eql(u32, &m.coda, &.{ 36, 37, 38, 39 }) or
++            !std.mem.eql(u32, &m.core, &.{ core_start, core_end }) or
++            m.coda.len == 0 or core_end + m.coda.len > backbone or
+             m.passes != 3 or m.entry_rank != entry_rank or m.hidden != cfg.hidden or m.hc_mult != cfg.hc_mult or
+-            m.lora_rank != lora_rank or m.lora_scale != 2 or m.control or
+-            !m.adapters.core.valid(core_start, core_end) or !m.adapters.coda.valid(core_end, backbone))
++            m.lora_rank != lora_rank or !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control or m.delta_rms_match or
++            !m.adapters.core.valid(core_start, core_end) or
++            !m.adapters.coda.valid(core_end, core_end + @as(u32, @intCast(m.coda.len))))
+             return error.UnsupportedLoopAdapter;
++        for (m.coda, core_end..) |got, want| if (got != want) return error.UnsupportedLoopAdapter;
+     }
+ };
+ 
+@@ -124,6 +128,17 @@ pub const Adapter = struct {
+     coda_file: safe.File,
+     identity: Digest,
+     zero: [2]bool,
++    coda_end: u32 = backbone,
++    lora_scale: f32 = 2.0,
++
++    /// Opens an adapter without a pre-pinned manifest digest (still SHA-256 verifies all safetensors files against loop.json).
++    pub fn openAny(a: std.mem.Allocator, io: std.Io, dir: []const u8, cfg: *const Config) !Adapter {
++        var path: [std.fs.max_path_bytes]u8 = undefined;
++        const manifest_path = try std.fmt.bufPrint(&path, "{s}/loop.json", .{dir});
++        const data = try std.Io.Dir.cwd().readFileAlloc(io, manifest_path, a, .limited(16 << 10));
++        defer a.free(data);
++        return open(a, io, dir, digest(data), cfg);
++    }
+ 
+     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, pin: Digest, cfg: *const Config) !Adapter {
+         try cfg.validateRelease();
+@@ -140,6 +155,8 @@ pub const Adapter = struct {
+         var result: Adapter = undefined;
+         result.identity = pin;
+         result.zero = .{ m.zero_gates.p1, m.zero_gates.p2 };
++        result.coda_end = core_end + @as(u32, @intCast(m.coda.len));
++        result.lora_scale = m.lora_scale;
+         result.entry_file = try openFile(a, io, dir, "entry.safetensors", m.entry_sha256);
+         errdefer result.entry_file.close(io);
+         result.core_file = try openFile(a, io, dir, "core/adapter.safetensors", m.adapters.core.adapter_sha256);
+@@ -177,8 +194,9 @@ pub const Adapter = struct {
+         return p.blockFor(cfg, layer, rank, ranks);
+     }
+ 
+-    fn blockFor(p: *const Adapter, cfg: *const Config, layer: u32, rank: u32, ranks: u32) !Block {
+-        if (layer < core_start or layer >= backbone) return error.UnsupportedLoopLayer;
++    /// All mapped factors for one layer (any TP world >= 1).
++    pub fn blockFor(p: *const Adapter, cfg: *const Config, layer: u32, rank: u32, ranks: u32) !Block {
++        if (layer < core_start or layer >= p.coda_end) return error.UnsupportedLoopLayer;
+         const file = if (layer < core_end) &p.core_file else &p.coda_file;
+         const specs = try names.blockGroups(cfg, layer, rank, ranks, true);
+         var result: Block = .{};
+@@ -209,7 +227,7 @@ pub const Adapter = struct {
+         if (depth == .one) return .{ .weights = 0, .swa_per_slot = 0 };
+         const e = try p.entry(cfg, 1);
+         var bytes = e.factor.a.byteSize() + e.factor.b.byteSize() + e.gm.byteSize() + e.gs.byteSize();
+-        for (core_start..backbone) |l| {
++        for (core_start..p.coda_end) |l| {
+             const layer = try p.block(cfg, @intCast(l), rank, ranks);
+             for (layer.factors()) |site| bytes += site.factor.a.byteSize() + site.factor.b.byteSize();
+         }
+@@ -219,7 +237,7 @@ pub const Adapter = struct {
+ 
+     fn checkWeights(p: *const Adapter, cfg: *const Config) !void {
+         if (p.entry_file.names.count() != 8 or p.core_file.names.count() != (core_end - core_start) * 30 or
+-            p.coda_file.names.count() != (backbone - core_end) * 30) return error.BadLoopTensorCount;
++            p.coda_file.names.count() != (p.coda_end - core_end) * 30) return error.BadLoopTensorCount;
+         for (1..3) |pass| {
+             const e = try p.entry(cfg, @intCast(pass));
+             const gm_zero = try allZero(e.gm);
+@@ -228,7 +246,7 @@ pub const Adapter = struct {
+             try finite(e.factor.a);
+             try finite(e.factor.b);
+         }
+-        for (core_start..backbone) |l| {
++        for (core_start..p.coda_end) |l| {
+             const layer = try p.blockFor(cfg, @intCast(l), 0, 1);
+             for (layer.factors()) |site| {
+                 try finite(site.factor.a);
+@@ -367,7 +385,7 @@ test "loop admission checks layout and releases all files if the tensor count is
+     var m: Manifest = .{
+         .format = "sushi-dsv41-loop-v1",
+         .core = .{ core_start, core_end },
+-        .coda = .{ 36, 37, 38, 39 },
++        .coda = &.{ 36, 37, 38, 39 },
+         .passes = 3,
+         .entry_rank = entry_rank,
+         .hidden = cfg.hidden,
+@@ -407,3 +425,33 @@ test "loop admission checks layout and releases all files if the tensor count is
+     defer t.allocator.free(path);
+     try t.expectError(error.BadLoopTensorCount, Adapter.open(t.allocator, t.io, path, digest(json), &cfg));
+ }
++
++test "loop admission accepts v41 2-layer coda (L36..37) and refuses delta_rms_match" {
++    const t = std.testing;
++    const cfg: Config = .{};
++    var core_layers: [12]u32 = undefined;
++    for (&core_layers, core_start..) |*id, layer| id.* = @intCast(layer);
++    var m: Manifest = .{
++        .format = "sushi-dsv41-loop-v1",
++        .core = .{ core_start, core_end },
++        .coda = &.{ 36, 37 },
++        .passes = 3,
++        .entry_rank = entry_rank,
++        .hidden = cfg.hidden,
++        .hc_mult = cfg.hc_mult,
++        .lora_rank = lora_rank,
++        .lora_scale = 2.0,
++        .lora_round = "trainer",
++        .control = false,
++        .delta_rms_match = false,
++        .zero_gates = .{ .p1 = false, .p2 = false },
++        .entry_sha256 = "unused",
++        .adapters = .{
++            .core = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets },
++            .coda = .{ .layers = &.{ 36, 37 }, .adapter_sha256 = "unused", .targets = &targets },
++        },
++    };
++    try m.check(&cfg);
++    m.delta_rms_match = true;
++    try t.expectError(error.UnsupportedLoopAdapter, m.check(&cfg));
++}
+diff --git a/zig/src/families/deepseek_v41/loop_runtime.zig b/zig/src/families/deepseek_v41/loop_runtime.zig
+new file mode 100644
+index 00000000..4e8b55f2
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/loop_runtime.zig
+@@ -0,0 +1,457 @@
++//! GPU runtime for DeepSeek-V4.1 recurrent-depth LoRA (`sushi-dsv41-loop-v1`).
++//!
++//! Environment knobs (must match on every TP rank):
++//!   TF_DS_LOOP_DIR       Path to exported sushi-dsv41-loop-v1 directory (loop.json, entry.safetensors, core/, coda/)
++//!   TF_DS_LOOP           Recurrent depth T (1 = stock, 2 or 3 = looped; defaults to 2 when TF_DS_LOOP_DIR is set)
++//!   TF_DS_LOOP_ZERO      "1" zeroes entry gates (gs, gm) and all LoRA B matrices for bit-exact Gate 0B identity proof
++//!   TF_DS_LOOP_CD_OMEGA  LoopCD-Hidden extrapolation weight (f32, default 0.0 = off, e.g. 0.15)
++//!   TF_DS_LOOP_CD_REF    LoopCD-Hidden reference pass: "prev" (default) or "first"
++
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const bf16 = core.bf16_round;
++const Config = @import("config.zig").Config;
++const adapter = @import("loop_adapter.zig");
++const names = @import("names.zig");
++const run = @import("run.zig");
++const dk = @import("dsv41_kernels");
++const plain_blas = dk.plain_blas;
++
++pub const log = std.log.scoped(.dsv41_loop);
++
++pub const tile_rows: usize = 256;
++pub const entry_eps: f32 = 1e-6;
++
++pub const EnvConfig = struct {
++    dir: ?[]const u8 = null,
++    depth: u8 = 1,
++    zero: bool = false,
++    cd_omega: f32 = 0.0,
++    cd_ref_first: bool = false,
++
++    pub fn fromEnv() !EnvConfig {
++        const env = @import("sys").environment;
++        var out: EnvConfig = .{};
++        if (env.Process.get(.{}, "TF_DS_LOOP_DIR")) |dir| {
++            if (dir.len > 0) {
++                out.dir = dir;
++                out.depth = 2;
++            }
++        }
++        if (env.Process.get(.{}, "TF_DS_LOOP")) |raw| {
++            if (raw.len > 0) {
++                const d = std.fmt.parseInt(u8, raw, 10) catch return error.UnsupportedLoopDepth;
++                if (d < 1 or d > 3) return error.UnsupportedLoopDepth;
++                out.depth = d;
++            }
++        }
++        out.zero = try env.read(bool, "TF_DS_LOOP_ZERO", false);
++        if (env.Process.get(.{}, "TF_DS_LOOP_CD_OMEGA")) |raw| {
++            if (raw.len > 0) {
++                const w = std.fmt.parseFloat(f32, raw) catch return error.BadLoopCdOmega;
++                if (!std.math.isFinite(w)) return error.BadLoopCdOmega;
++                out.cd_omega = w;
++            }
++        }
++        if (env.Process.get(.{}, "TF_DS_LOOP_CD_REF")) |raw| {
++            if (std.mem.eql(u8, raw, "first")) {
++                out.cd_ref_first = true;
++            } else if (std.mem.eql(u8, raw, "prev") or raw.len == 0) {
++                out.cd_ref_first = false;
++            } else {
++                return error.BadLoopCdRef;
++            }
++        }
++        if (out.depth > 1 and out.dir == null) return error.MissingLoopAdapterDir;
++        return out;
++    }
++
++    pub fn enabled(self: EnvConfig) bool {
++        return self.dir != null and self.depth > 1;
++    }
++};
++
++pub const PairDev = struct {
++    a: u64 = 0, // bf16 [k, r]
++    b: u64 = 0, // bf16 [r, n] (pre-scaled by lora_scale)
++    k: u32 = 0,
++    n: u32 = 0,
++};
++
++pub const EntryDev = struct {
++    a: u64 = 0, // f32 [2*D, entry_rank]
++    b: u64 = 0, // f32 [entry_rank, D]
++    gs: u64 = 0, // f32 [hc, D]
++    gm: u64 = 0, // f32 [hc, D]
++    zero: bool = true,
++};
++
++pub const max_woa_groups: usize = 8;
++
++pub const LayerLoraDev = struct {
++    present: bool = false,
++    wq_a: PairDev = .{},
++    wq_b: PairDev = .{},
++    wkv: PairDev = .{},
++    wo_a: [max_woa_groups]PairDev = @splat(.{}),
++    wo_b: PairDev = .{},
++    shared_w1: PairDev = .{},
++    shared_w2: PairDev = .{},
++    shared_w3: PairDev = .{},
++};
++
++pub const Runtime = struct {
++    gpa: std.mem.Allocator,
++    cfg: EnvConfig,
++    identity: adapter.Digest,
++    core_start: u32 = adapter.core_start,
++    core_end: u32 = adapter.core_end,
++    coda_end: u32 = 40,
++    lora_rank: u32 = adapter.lora_rank,
++    entry_rank: u32 = adapter.entry_rank,
++    lora_scale: f32 = 2.0,
++    hidden: u32 = 0,
++    hc_mult: u32 = 0,
++    entries: [2]EntryDev = @splat(.{}),
++    layers: [64]LayerLoraDev = @splat(.{}),
++    blas: *plain_blas.PlainBlas,
++    weights_buf: cuda.DeviceBuffer,
++    ws_buf: cuda.DeviceBuffer,
++    ws_pair: u64 = 0, // f32 [tile_rows * hc, 2 * D]
++    ws_shat: u64 = 0, // f32 [tile_rows * hc, D]
++    ws_mid_f32: u64 = 0, // f32 [tile_rows * hc, entry_rank]
++    ws_delta: u64 = 0, // f32 [tile_rows * hc, D]
++    ws_mid_bf16: u64 = 0, // bf16 [tile_rows, lora_rank]
++    ws_x_bf16: u64 = 0, // bf16 [tile_rows, max(D, expert_width)] (for f32 prefill shared_w2 input)
++
++    pub fn open(
++        gpa: std.mem.Allocator,
++        io: std.Io,
++        d: *const cuda.Driver,
++        stream: cuda.Stream,
++        kernels: *const dk.Kernels,
++        model_cfg: *const Config,
++        rank: u32,
++        world: u32,
++        env_cfg: EnvConfig,
++    ) !*Runtime {
++        // Fail fast if loop CUDA kernels are missing from the loaded glue fatbin.
++        const fops = kernels.ops;
++        if (fops.loop_entry_prep == null or fops.loop_entry_apply == null or fops.loop_cd_hidden == null or
++            fops.loop_swiglu_bf16 == null or fops.loop_add_bf16 == null or fops.loop_add_bf16_to_f32 == null or
++            fops.loop_f32_to_bf16 == null) return error.MissingLoopKernels;
++        // Dedicated cuBLASLt handle + workspace so main-stream loop GEMMs never race side-stream ix_wp GEMMs.
++        const blas = try plain_blas.PlainBlas.init(d);
++        errdefer blas.deinit();
++
++        const dir = env_cfg.dir orelse return error.MissingLoopAdapterDir;
++        var adp = try adapter.Adapter.openAny(gpa, io, dir, model_cfg);
++        defer adp.close(io);
++
++        // First compute total weight bytes to pack into one aligned device buffer.
++        const D: usize = model_cfg.hidden;
++        const hc: usize = model_cfg.hc_mult;
++        const er: usize = adapter.entry_rank;
++        const lr: usize = adapter.lora_rank;
++        var w_total: usize = 0;
++        for (1..3) |_| {
++            w_total = align256(w_total) + 2 * D * er * 4; // a
++            w_total = align256(w_total) + er * D * 4; // b
++            w_total = align256(w_total) + hc * D * 4; // gs
++            w_total = align256(w_total) + hc * D * 4; // gm
++        }
++        for (adapter.core_start..adp.coda_end) |l| {
++            const blk = try adp.blockFor(model_cfg, @intCast(l), rank, world);
++            for (blk.factors()) |site| {
++                w_total = align256(w_total) + site.factor.a.rows * site.factor.a.cols * 2;
++                w_total = align256(w_total) + site.factor.b.rows * site.factor.b.cols * 2;
++            }
++        }
++        w_total = align256(w_total);
++
++        const host_weights = try gpa.alloc(u8, w_total);
++        defer gpa.free(host_weights);
++        @memset(host_weights, 0);
++
++        var weights_buf = try cuda.DeviceBuffer.alloc(d, w_total);
++        errdefer weights_buf.free();
++
++        // Workspace buffer (tiled by tile_rows=256 so prefill uses bounded ~45 MiB VRAM).
++        var ws_off: usize = 0;
++        const off_pair = ws_off;
++        ws_off = align256(ws_off + tile_rows * hc * 2 * D * 4);
++        const off_shat = ws_off;
++        ws_off = align256(ws_off + tile_rows * hc * D * 4);
++        const off_mid_f32 = ws_off;
++        ws_off = align256(ws_off + tile_rows * hc * er * 4);
++        const off_delta = ws_off;
++        ws_off = align256(ws_off + tile_rows * hc * D * 4);
++        const off_mid_bf16 = ws_off;
++        ws_off = align256(ws_off + tile_rows * lr * 2);
++        const off_x_bf16 = ws_off;
++        ws_off = align256(ws_off + tile_rows * @max(D, @as(usize, model_cfg.expert_width)) * 2);
++
++        var ws_buf = try cuda.DeviceBuffer.alloc(d, ws_off);
++        errdefer ws_buf.free();
++
++        const rt = try gpa.create(Runtime);
++        errdefer gpa.destroy(rt);
++        rt.* = .{
++            .gpa = gpa,
++            .cfg = env_cfg,
++            .identity = adp.identity,
++            .core_start = adapter.core_start,
++            .core_end = adapter.core_end,
++            .coda_end = adp.coda_end,
++            .lora_rank = adapter.lora_rank,
++            .entry_rank = adapter.entry_rank,
++            .lora_scale = adp.lora_scale,
++            .hidden = model_cfg.hidden,
++            .hc_mult = model_cfg.hc_mult,
++            .blas = blas,
++            .weights_buf = weights_buf,
++            .ws_buf = ws_buf,
++            .ws_pair = ws_buf.ptr + off_pair,
++            .ws_shat = ws_buf.ptr + off_shat,
++            .ws_mid_f32 = ws_buf.ptr + off_mid_f32,
++            .ws_delta = ws_buf.ptr + off_delta,
++            .ws_mid_bf16 = ws_buf.ptr + off_mid_bf16,
++            .ws_x_bf16 = ws_buf.ptr + off_x_bf16,
++        };
++
++        var cur: usize = 0;
++        const base_ptr = weights_buf.ptr;
++        // Pack entry tensors (FP32)
++        for (1..3, 0..) |pass, pi| {
++            const e = try adp.entry(model_cfg, @intCast(pass));
++            cur = align256(cur);
++            const ptr_a = base_ptr + cur;
++            packMatrixF32(host_weights, &cur, e.factor.a, 1.0, false);
++            cur = align256(cur);
++            const ptr_b = base_ptr + cur;
++            packMatrixF32(host_weights, &cur, e.factor.b, 1.0, false);
++            cur = align256(cur);
++            const ptr_gs = base_ptr + cur;
++            packMatrixF32(host_weights, &cur, e.gs, 1.0, env_cfg.zero);
++            cur = align256(cur);
++            const ptr_gm = base_ptr + cur;
++            packMatrixF32(host_weights, &cur, e.gm, 1.0, env_cfg.zero);
++            rt.entries[pi] = .{
++                .a = ptr_a,
++                .b = ptr_b,
++                .gs = ptr_gs,
++                .gm = ptr_gm,
++                .zero = e.zero or env_cfg.zero,
++            };
++        }
++        // Pack core + coda LoRA tensors (BF16, B pre-scaled by lora_scale)
++        const own_groups = try @import("partition.zig").outputGroups(model_cfg.o_groups, rank, world);
++        for (adapter.core_start..adp.coda_end) |l| {
++            const blk = try adp.blockFor(model_cfg, @intCast(l), rank, world);
++            var ll = &rt.layers[l];
++            ll.present = true;
++            for (blk.factors()) |site| {
++                cur = align256(cur);
++                const ptr_a = base_ptr + cur;
++                packMatrixBf16(host_weights, &cur, site.factor.a, 1.0, false);
++                cur = align256(cur);
++                const ptr_b = base_ptr + cur;
++                packMatrixBf16(host_weights, &cur, site.factor.b, adp.lora_scale, env_cfg.zero);
++                const pair: PairDev = .{
++                    .a = ptr_a,
++                    .b = ptr_b,
++                    .k = @intCast(site.factor.a.rows),
++                    .n = @intCast(site.factor.b.cols),
++                };
++                switch (site.proj) {
++                    .wq_a => ll.wq_a = pair,
++                    .wq_b => ll.wq_b = pair,
++                    .wkv => ll.wkv = pair,
++                    .wo_a => {
++                        if (site.group < own_groups.lo) return error.UnsupportedLoopAdapter;
++                        const local_g = site.group - own_groups.lo;
++                        if (local_g >= max_woa_groups) return error.UnsupportedLoopAdapter;
++                        ll.wo_a[local_g] = pair;
++                    },
++                    .wo_b => ll.wo_b = pair,
++                    .shared_w1 => ll.shared_w1 = pair,
++                    .shared_w2 => ll.shared_w2 = pair,
++                    .shared_w3 => ll.shared_w3 = pair,
++                    else => {},
++                }
++            }
++        }
++
++        // Upload packed weights to GPU and synchronize before first graph capture.
++        try weights_buf.upload(0, host_weights);
++        try stream.synchronize();
++        log.info(
++            "rank {d}/{d} loaded {s}: depth={d} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
++            .{
++                rank,
++                world,
++                dir,
++                env_cfg.depth,
++                rt.core_start,
++                rt.core_end,
++                rt.core_end,
++                rt.coda_end,
++                rt.lora_scale,
++                env_cfg.cd_omega,
++                if (env_cfg.cd_ref_first) "first" else "prev",
++                env_cfg.zero,
++                @as(f64, @floatFromInt(w_total)) / (1024.0 * 1024.0),
++                @as(f64, @floatFromInt(ws_off)) / (1024.0 * 1024.0),
++            },
++        );
++        return rt;
++    }
++
++    pub fn deinit(rt: *Runtime) void {
++        rt.blas.deinit();
++        rt.ws_buf.free();
++        rt.weights_buf.free();
++        rt.gpa.destroy(rt);
++    }
++
++    pub fn hasLora(rt: *const Runtime, layer: u32) bool {
++        return layer < rt.layers.len and rt.layers[layer].present;
++    }
++
++    /// Saves (streams, pre) into (anchor_h, anchor_pre) before pass 0 enters core_start.
++    pub fn saveAnchor(rt: *const Runtime, r: *run.Runner, streams: u64, pre: u64, anchor_h: u64, anchor_pre: u64, n: usize) !void {
++        const s = r.stream.handle;
++        const h_bytes: usize = n * @as(usize, rt.hc_mult) * @as(usize, rt.hidden) * 2;
++        const p_bytes: usize = n * @as(usize, rt.hc_mult) * 4;
++        try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(anchor_h, streams, h_bytes, s), "cuMemcpyDtoDAsync(loop_anchor_h)");
++        try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(anchor_pre, pre, p_bytes, s), "cuMemcpyDtoDAsync(loop_anchor_pre)");
++    }
++
++    /// Saves streams into cd_ref after the configured LoopCD reference pass.
++    pub fn saveCdRef(rt: *const Runtime, r: *run.Runner, streams: u64, cd_ref: u64, n: usize) !void {
++        const h_bytes: usize = n * @as(usize, rt.hc_mult) * @as(usize, rt.hidden) * 2;
++        try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(cd_ref, streams, h_bytes, r.stream.handle), "cuMemcpyDtoDAsync(loop_cd_ref)");
++    }
++
++    /// Applies workspace entry for pass `pass` (1 or 2): updates `streams` in place and restores `pre = anchor_pre`.
++    pub fn applyEntry(rt: *const Runtime, r: *run.Runner, anchor_h: u64, anchor_pre: u64, streams: u64, pre: u64, n: usize, pass: u32) !void {
++        const s = r.stream.handle;
++        const p_bytes: usize = n * @as(usize, rt.hc_mult) * 4;
++        // Restore anchor_pre (exact parity with loop.py: pres = anchor[1])
++        try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(pre, anchor_pre, p_bytes, s), "cuMemcpyDtoDAsync(loop_restore_pre)");
++
++        const idx: usize = @min(@as(usize, pass -| 1), rt.entries.len - 1);
++        const ent = rt.entries[idx];
++        const hc: usize = rt.hc_mult;
++        const D: usize = rt.hidden;
++        if (ent.zero) {
++            const h_bytes: usize = n * hc * D * 2;
++            try r.d.check(r.d.api.cuMemcpyDtoDAsync_v2(streams, anchor_h, h_bytes, s), "cuMemcpyDtoDAsync(loop_zero_entry)");
++            return;
++        }
++        const pb = rt.blas;
++        const k = r.kernels.others(r.stream);
++        const er: usize = rt.entry_rank;
++        var row0: usize = 0;
++        while (row0 < n) : (row0 += tile_rows) {
++            const m = @min(tile_rows, n - row0);
++            const m_hc = m * hc;
++            const byte_off = row0 * hc * D * 2;
++            const a_ptr = anchor_h + byte_off;
++            const s_ptr = streams + byte_off;
++            try k.loopEntryPrep(a_ptr, s_ptr, rt.ws_pair, rt.ws_shat, m_hc, D, entry_eps);
++            try pb.runF32RowMajor(r.stream, rt.ws_pair, ent.a, rt.ws_mid_f32, m_hc, er, 2 * D, 2 * D, er, 1.0, 0.0);
++            try pb.runF32RowMajor(r.stream, rt.ws_mid_f32, ent.b, rt.ws_delta, m_hc, D, er, er, D, 1.0, 0.0);
++            try k.loopEntryApply(a_ptr, rt.ws_shat, ent.gs, ent.gm, rt.ws_delta, s_ptr, m, hc, D);
++        }
++    }
++
++    /// Applies LoopCD-Hidden in place on `streams` using `cd_ref`.
++    pub fn applyCd(rt: *const Runtime, r: *run.Runner, streams: u64, cd_ref: u64, n: usize) !void {
++        if (rt.cfg.cd_omega == 0.0) return;
++        const k = r.kernels.others(r.stream);
++        try k.loopCdHidden(streams, cd_ref, streams, n * @as(usize, rt.hc_mult), rt.hidden, rt.cfg.cd_omega, entry_eps);
++    }
++
++    /// Applies LoRA delta: Y[n, out_n] += (X[n, k] @ A[k, r]) @ B_scaled[r, out_n] using cuBLASLt BF16 Tensor Cores.
++    pub fn applyLora(
++        rt: *const Runtime,
++        r: *run.Runner,
++        layer: u32,
++        proj: names.Proj,
++        group: u32,
++        x_ptr: u64,
++        x_stride: usize,
++        x_is_f32: bool,
++        y_ptr: u64,
++        y_stride: usize,
++        y_is_f32: bool,
++        n: usize,
++    ) !void {
++        if (n == 0 or rt.cfg.zero) return;
++        if (layer >= rt.layers.len or !rt.layers[layer].present) return;
++        const ll = &rt.layers[layer];
++        const pair: PairDev = switch (proj) {
++            .wq_a => ll.wq_a,
++            .wq_b => ll.wq_b,
++            .wkv => ll.wkv,
++            .wo_a => if (group < max_woa_groups) ll.wo_a[group] else return error.BadGlue,
++            .wo_b => ll.wo_b,
++            .shared_w1 => ll.shared_w1,
++            .shared_w2 => ll.shared_w2,
++            .shared_w3 => ll.shared_w3,
++            else => return error.BadGlue,
++        };
++        if (pair.a == 0 or pair.b == 0) return;
++        const pb = rt.blas;
++        const k_ops = r.kernels.others(r.stream);
++        const lr: usize = rt.lora_rank;
++        const in_k: usize = pair.k;
++        const out_n: usize = pair.n;
++        const x_elem: usize = if (x_is_f32) 4 else 2;
++        const y_elem: usize = if (y_is_f32) 4 else 2;
++        var row0: usize = 0;
++        while (row0 < n) : (row0 += tile_rows) {
++            const m = @min(tile_rows, n - row0);
++            var x_in = x_ptr + row0 * x_stride * x_elem;
++            var x_rs = x_stride;
++            if (x_is_f32) {
++                // Only occurs for prefill shared_w2 where input `ar` is contiguous [m, in_k] f32.
++                if (x_stride != in_k) return error.BadGlue;
++                try k_ops.loopF32ToBf16(x_in, rt.ws_x_bf16, m * in_k);
++                x_in = rt.ws_x_bf16;
++                x_rs = in_k;
++            }
++            const y_out = y_ptr + row0 * y_stride * y_elem;
++            try pb.runBf16RowMajor(r.stream, x_in, pair.a, rt.ws_mid_bf16, m, lr, in_k, x_rs, lr, .bf16, 1.0, 0.0);
++            try pb.runBf16RowMajor(r.stream, rt.ws_mid_bf16, pair.b, y_out, m, out_n, lr, lr, y_stride, if (y_is_f32) .f32 else .bf16, 1.0, 1.0);
++        }
++    }
++};
++
++fn align256(n: usize) usize {
++    return std.mem.alignForward(usize, n, 256);
++}
++
++fn packMatrixF32(dst: []u8, cursor: *usize, m: adapter.Matrix, scale: f32, zero: bool) void {
++    var out = std.mem.bytesAsSlice(f32, dst[cursor.* .. cursor.* + m.rows * m.cols * 4]);
++    for (0..m.rows) |i| {
++        const src_row = m.row(i);
++        for (0..m.cols) |j| {
++            out[i * m.cols + j] = if (zero) 0.0 else src_row[j] * scale;
++        }
++    }
++    cursor.* += m.rows * m.cols * 4;
++}
++
++fn packMatrixBf16(dst: []u8, cursor: *usize, m: adapter.Matrix, scale: f32, zero: bool) void {
++    var out = std.mem.bytesAsSlice(u16, dst[cursor.* .. cursor.* + m.rows * m.cols * 2]);
++    for (0..m.rows) |i| {
++        const src_row = m.row(i);
++        for (0..m.cols) |j| {
++            out[i * m.cols + j] = if (zero) 0 else bf16.bits(src_row[j] * scale);
++        }
++    }
++    cursor.* += m.rows * m.cols * 2;
++}
+diff --git a/zig/src/families/deepseek_v41/plain_blas.zig b/zig/src/families/deepseek_v41/plain_blas.zig
+index 646de351..e06ba92d 100644
+--- a/zig/src/families/deepseek_v41/plain_blas.zig
++++ b/zig/src/families/deepseek_v41/plain_blas.zig
+@@ -16,7 +16,9 @@ pub const PlainBlas = struct {
+         k: u64,
+         x_rs: u64,
+         y_rs: u64,
++        in_dt: lt_mod.DataType,
+         out_dt: lt_mod.DataType,
++        trans_w: bool,
+     };
+ 
+     const Entry = struct {
+@@ -99,31 +101,41 @@ pub const PlainBlas = struct {
+ 
+     /// Row-major OUT[m, n] (stride y_rs) = X[m, k] (stride x_rs) @ W[n, k]^T (stride k), BF16 inputs, FP32 accumulate.
+     pub fn run(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
+-        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16);
++        return pb.runEx(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16, .bf16, true, 1.0, 0.0);
+     }
+ 
+     pub fn runF32(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64) !void {
+-        return pb.runTyped(stream, x, w, out, m, n, k, x_rs, y_rs, .f32);
++        return pb.runEx(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16, .f32, true, 1.0, 0.0);
+     }
+ 
+-    fn runTyped(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType) !void {
++    /// Row-major OUT[m, n] = alpha * (X[m, k] @ W[k, n]) + beta * OUT[m, n], FP32 (for loop entry A/B).
++    pub fn runF32RowMajor(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, alpha: f32, beta: f32) !void {
++        return pb.runEx(stream, x, w, out, m, n, k, x_rs, y_rs, .f32, .f32, false, alpha, beta);
++    }
++
++    /// Row-major OUT[m, n] = alpha * (X[m, k] @ W[k, n]) + beta * OUT[m, n], BF16 inputs, BF16 or F32 out (for loop LoRA).
++    pub fn runBf16RowMajor(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, out_dt: lt_mod.DataType, alpha: f32, beta: f32) !void {
++        return pb.runEx(stream, x, w, out, m, n, k, x_rs, y_rs, .bf16, out_dt, false, alpha, beta);
++    }
++
++    fn runEx(pb: *PlainBlas, stream: cuda.Stream, x: u64, w: u64, out: u64, m: u64, n: u64, k: u64, x_rs: u64, y_rs: u64, in_dt: lt_mod.DataType, out_dt: lt_mod.DataType, trans_w: bool, alpha: f32, beta: f32) !void {
+         const ws = try pb.workspaceFor(stream);
+-        const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .out_dt = out_dt };
++        const key: Key = .{ .m = m, .n = n, .k = k, .x_rs = x_rs, .y_rs = y_rs, .in_dt = in_dt, .out_dt = out_dt, .trans_w = trans_w };
+         for (pb.entries[0..pb.len]) |*e| {
+             if (std.meta.eql(e.key, key)) {
+-                return e.gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
++                return e.gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
+             }
+         }
+         const gemm = try lt_mod.Gemm.init(&pb.lt, pb.handle, .{
+-            .ta = .t,
++            .ta = if (trans_w) .t else .n,
+             .tb = .n,
+             .m = n,
+             .n = m,
+             .k = k,
+-            .a = .bf16,
+-            .b = .bf16,
++            .a = in_dt,
++            .b = in_dt,
+             .c = out_dt,
+-            .lda = k,
++            .lda = if (trans_w) k else n,
+             .ldb = x_rs,
+             .ldc = y_rs,
+         }, ws.len);
+@@ -138,6 +150,6 @@ pub const PlainBlas = struct {
+             break :blk idx;
+         };
+         pb.entries[slot] = .{ .key = key, .gemm = gemm };
+-        return pb.entries[slot].gemm.run(1.0, w, x, 0.0, out, ws.ptr, ws.len, stream.handle);
++        return pb.entries[slot].gemm.run(alpha, w, x, beta, out, ws.ptr, ws.len, stream.handle);
+     }
+ };
+diff --git a/zig/src/families/deepseek_v41/sessions_gpu.zig b/zig/src/families/deepseek_v41/sessions_gpu.zig
+index cabd079c..af1aaf73 100644
+--- a/zig/src/families/deepseek_v41/sessions_gpu.zig
++++ b/zig/src/families/deepseek_v41/sessions_gpu.zig
+@@ -133,7 +133,7 @@ pub const Sessions = struct {
+         defer la.deinit();
+         const layers = try f.backbone(la.allocator());
+         for (layers) |L| {
+-            for ([_][]const u8{ "swa.v", "swa.s", "carry" }) |part| {
++            for ([_][]const u8{ "swa.v", "swa.s", "p1.swa.v", "p1.swa.s", "p2.swa.v", "p2.swa.s", "carry" }) |part| {
+                 const role = try std.fmt.allocPrint(na, "s.L{d}.{s}", .{ L, part });
+                 const size = plan.sizes.get(role) orelse continue;
+                 if (f.runner.addressOf(role) == null) return error.Unbound;
+@@ -187,7 +187,9 @@ pub const Sessions = struct {
+             h.update(std.mem.asBytes(&[_]u32{ kx.world, kx.rank, kx.pool.page }));
+             const checkpoint = shape.checkpoint orelse return error.MissingCheckpointIdentity;
+             const identity = @import("session_identity.zig");
+-            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias });
++            const loop_id: ?[32]u8 = if (f.loop) |lp| lp.identity else null;
++            const loop_zero: bool = if (f.loop) |lp| lp.cfg.zero else false;
++            const semantics = identity.semantics(.{ .config = f.cfg.*, .options = f.opts, .mode = pf.state(f).mode, .ds_blocks = shape.ds_blocks, .images = f.images, .image_bias = f.image_bias, .loop_id = loop_id, .loop_zero = loop_zero });
+             identity.bind(&h, checkpoint, layers, s.pieces, &semantics);
+             var full: [32]u8 = undefined;
+             h.final(&full);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 15dbdb13..11c0a071 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -3,6 +3,7 @@ const std = @import("std");
+ const Rule = @import("environment.zig").Rule;
+ 
+ pub const rules = [_]Rule{
++    .{ .name = "TF_DS_LOOP_ZERO", .scope = .dsv41, .kind = .flag, .forms = "0 or 1" },
+     .{ .name = "TF_DSV41_MHC_DEFER", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_COEF_LATE", .scope = .dsv41, .kind = .toggle, .trim = " \t", .no_word = false, .forms = "0, 1, true, false, on, off or yes (any case)" },
+     .{ .name = "TF_DSV41_LOOKUP", .scope = .dsv41, .kind = .toggle, .trim = " \t", .forms = "0, 1, true, false, on, off, yes or no (any case); blank turns lookup drafts off" },

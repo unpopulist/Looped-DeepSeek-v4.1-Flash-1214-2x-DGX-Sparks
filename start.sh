@@ -667,6 +667,18 @@ if (( ATTIC_ACTIVE[1] == 1 )); then
   )
 fi
 
+LOOP_VOL_R1=""
+if [[ -n "${LOOP_DIR:-}" ]]; then
+  WORKER_LOOP_DIR="${WORKER_LOOP_DIR:-\$HOME/.cache/dsv41-tensorfold/loop-adapter}"
+  [[ -s "$LOOP_DIR/loop.json" ]] || die "LOOP_DIR $LOOP_DIR is missing loop.json"
+  LOOP_VOL_R1="-v $WORKER_LOOP_DIR:/loop:ro"
+  if (( ! DRY )); then
+    log "Syncing recurrent-depth loop adapter from $LOOP_DIR to $(worker_host 1) (passes=${LOOP_PASSES:-2})"
+    tar -C "$LOOP_DIR" -cf - . | worker 1 "rm -rf $WORKER_LOOP_DIR && mkdir -p $WORKER_LOOP_DIR && tar -C $WORKER_LOOP_DIR -xf -" \
+      || die "failed to sync LOOP_DIR $LOOP_DIR to $(worker_host 1)"
+  fi
+fi
+
 cmd1="tf-dsv41 follow /model /assets"
 remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE_DIR && \
   docker run -d --name $CONTAINER_NAME $RUN_ARGS $SECCOMP_ARG_WORKER \
@@ -677,6 +689,7 @@ remote="mkdir -p $WORKER_PREPARED_DIR $WORKER_SESSIONS_DIR $WORKER_RUNTIME_CACHE
     -v $WORKER_PREPARED_DIR:/prepared \
     -v $WORKER_SESSIONS_DIR:/sessions \
     -v $WORKER_RUNTIME_CACHE_DIR:/cache \
+    ${LOOP_VOL_R1} \
     ${ATTIC_VOL_R1} \
     $(envs "${ENGINE_ENV[@]}" "${ATTIC_ENV_R1[@]}" "TF_TP_RANK=1" "TF_TP_ROCE_HCA=${NODE_HCAS[1]}") \
     $(rank_nccl_env 1) \
@@ -698,6 +711,7 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
+if [[ -n "${LOOP_DIR:-}" ]]; then here+=(-v "$LOOP_DIR:/loop:ro"); fi
 ATTIC_ENV_R0=()
 if (( ATTIC_ACTIVE[0] == 1 )); then
   here+=(-v "$ATTIC_SOCK_DIR:/run/spark-attic" -v "$SPARK_ATTIC_KEY_FILE:/etc/spark-attic/key:ro")

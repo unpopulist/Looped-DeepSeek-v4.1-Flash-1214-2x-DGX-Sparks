@@ -402,7 +402,7 @@ dsv41_engine_env() {
     "TF_DSV41_ASSETS=/assets"
     "TF_DSV41_ENGRAM_DIR=/engram"
     "TF_DSV41_PREPARED=/prepared"
-    "TF_DSV41_PREPARED_WRITE=1"
+    "TF_DSV41_PREPARED_WRITE=${PREPARED_WRITE:-1}"
     "TF_DSV41_CONTEXT=$CONTEXT"
     "TF_DSV41_POOL_TOKENS=$POOL_TOKENS"
     "TF_DSV41_SLOTS=$PARALLEL"
@@ -615,6 +615,12 @@ dsv41_engine_env() {
   fi
   if [[ "$ENGINE_MALLOC_TUNING" == 1 ]]; then
     _out+=("MALLOC_ARENA_MAX=2" "MALLOC_MMAP_THRESHOLD_=131072" "MALLOC_TRIM_THRESHOLD_=131072")
+  fi
+  if [[ -n "${LOOP_DIR:-}" ]]; then
+    _out+=("TF_DS_LOOP_DIR=/loop" "TF_DS_LOOP=${LOOP_PASSES:-2}")
+    [[ -z "${LOOP_ZERO:-}" ]] || _out+=("TF_DS_LOOP_ZERO=$LOOP_ZERO")
+    [[ -z "${LOOP_CD_OMEGA:-}" ]] || _out+=("TF_DS_LOOP_CD_OMEGA=$LOOP_CD_OMEGA")
+    [[ -z "${LOOP_CD_REF:-}" ]] || _out+=("TF_DS_LOOP_CD_REF=$LOOP_CD_REF")
   fi
 }
 
