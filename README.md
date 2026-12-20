@@ -4,7 +4,7 @@
   <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
-> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.1`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + adaptive `LOOP_MODE=effort` gating (`0901`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)** at `high`/`max` effort while keeping **`102–111 tok/s`** full `T=1` speed on `low`/`medium`/non-thinking requests. See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + adaptive `LOOP_MODE=effort` gating (`0901`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)** at `high`/`max` effort while keeping **`102–111 tok/s`** full `T=1` speed on `low`/`medium`/non-thinking requests, plus `v1.5.2` zero-rebuild memory reclaim (`~3.5–5.2 GiB/Spark` saved). See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
 
 ## Verified Benchmarks — Looped `v41-1214` vs Stock `1214-DERISKED`
 
@@ -49,9 +49,9 @@ Standard LLMs spend the exact same fixed layer depth on every token. **Recurrent
 2. **Learned Per-Stream Entry Gates + Frozen Readout:** Tiny `rank=128` entry gates blend the carried recurrent state back into the post-prelude anchor across all 4 `mHC` streams, while `rank=16` LoRA adapters steer core (`L24–35`) and coda (`L36–37`) layers. Readout layers **`L38–39` stay completely frozen** — preserving DeepSeek's native `DSpark` speculative drafter, clean `<think>` termination, and **`20/20`** strict tool calling.
 3. **LoopCD Contrastive Sharpening (`ω=0.15`):** Before the final coda layers, hidden-state contrastive decoding ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)) amplifies the exact refinement delta between pass 3 and pass 2 — lifting hard coding accuracy (`+4.0%` on LCB Hard) while **cutting median reasoning length by `-6.0%`** (reaching the right answer in fewer tokens).
 4. **Adaptive Effort Gating (`0901`, `LOOP_MODE=effort`):** Only `high` / `xhigh` / `max` reasoning requests pay the `T=3` recurrence cost (`~65.5 tok/s` warm code), while `none` / `low` / `medium` and non-thinking requests automatically drop to pure stock `T=1` (**`102–112 tok/s`**) in lockstep across both Sparks with isolated prefix KV caches. Use `LOOP_MODE=effort_think` to also gearshift back to `T=1` once `</think>` closes.
-5. **Ideal Fit for 2× DGX Sparks:** The entire adapter is only **`31.5M` parameters (`111 MiB` download, `~132 MiB/rank` live RAM)** with **zero additional KV cache**, preserving full **1,048,576-token (1M) context across 4 concurrent streams** on top of [MiaAI-Lab `v1.5.1`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`0001`–`0118` + `0900`–`0901`).
+5. **Ideal Fit for 2× DGX Sparks:** The entire adapter is only **`31.5M` parameters (`111 MiB` download, `~132 MiB/rank` live RAM)** with **zero additional KV cache**, preserving full **1,048,576-token (1M) context across 4 concurrent streams** on top of [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`0001`–`0118` + `0900`–`0901`, including `v1.5.2`'s `~3.5–5.2 GiB/Spark` memory reclaim defaults).
 
-### Quickstart (LoopLoRA Weights + `v1.5.1` Runtime)
+### Quickstart (LoopLoRA Weights + `v1.5.2` Runtime)
 
 ```bash
 git clone https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
@@ -68,7 +68,7 @@ POOL_TOKENS=1048576 LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" LOOP_PASSES=3
 
 ---
 
-## Base 2× DGX Spark Serving Stack (Upstream `v1.5.1`)
+## Base 2× DGX Spark Serving Stack (Upstream `v1.5.2`)
 
 Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0118`).
 
