@@ -24,6 +24,21 @@ Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 20
 | **Single-Stream Code (`T=1`, `off`/`low`/`med`)** | `~102–112 tok/s` | `46–52 tok/s` (`always`) | **`102–112 tok/s`** (`LOOP_MODE=effort`) | Full stock speed preserved! |
 | **Single-Stream Code (`T=3`, `high`/`max`)** | `~102–112 tok/s` | `46–52 tok/s` | **`~65.5 tok/s`** (`v1.5.1` graphed) | `3×` passes through `L24–35` |
 
+### Throughput & Prefill (`tools/bench.py`, `LOOP_MODE=effort`, `0` errors)
+
+`DSpark` speculative acceptance stays identical at **`0.53` (`T=3`) vs `0.52` (`T=1`)** because readout layers `L38–39` remain frozen.
+
+| Concurrency (512-tok prose, `temp=0`) | `T=1` (`off`/`low`/`med`) Agg / Per-Stream | `T=3 + LoopCD 0.15` (`high`/`max`) Agg / Per-Stream |
+|---|---:|---:|
+| **×1** | **`56.4`** / `56.4 tok/s` (`0.21s` TTFT) | **`38.4`** / `38.4 tok/s` (`0.44s` TTFT) |
+| **×2** | **`87.4`** / `44.6 tok/s` | **`57.2`** / `29.1 tok/s` |
+| **×3** | **`111.0`** / `38.5 tok/s` | **`71.3`** / `24.5 tok/s` |
+| **×4** | **`126.4`** / `33.0 tok/s` (`128.8` peak) | **`83.4`** / `21.3 tok/s` |
+
+| Uncached Prefill (`T=1`) | `2K` | `8K` | `32K` | `64K` |
+|---|---:|---:|---:|---:|
+| **Prefill tok/s (TTFT)** | **`2,213`** (`0.88s`) | **`2,660`** (`2.88s`) | **`2,794`** (`11.01s`) | **`2,881`** (`21.29s`) |
+
 ---
 
 ## Why Recurrent-Depth Looping Works & Improves This Serve
