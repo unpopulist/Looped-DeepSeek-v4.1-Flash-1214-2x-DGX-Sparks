@@ -74,7 +74,8 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # When LOOP_DIR is set, start.sh syncs the adapter folder to the worker and
 # mounts it at /loop:ro on both ranks. Leave unset for stock T=1 behavior.
 # LOOP_DIR=/path/to/exported-loop-adapter
-# LOOP_PASSES=2          # 1, 2, or 3 core passes (L24..L35)
+# LOOP_PASSES=3          # 1, 2, or 3 core passes (L24..L35)
+# LOOP_MODE=effort       # always | effort (high/xhigh/max only) | effort_think (gearshift to T=1 after </think>) | auto | think
 # LOOP_ZERO=0            # 1 = identity parity fixture mode
 # LOOP_CD_OMEGA=0.15     # optional Loop Contrastive Decoding weight
-# LOOP_CD_REF=1          # optional LoopCD reference pass index
+# LOOP_CD_REF=prev       # optional LoopCD reference pass: prev (default) or first

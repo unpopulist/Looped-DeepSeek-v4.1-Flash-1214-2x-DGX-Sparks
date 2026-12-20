@@ -618,6 +618,7 @@ dsv41_engine_env() {
   fi
   if [[ -n "${LOOP_DIR:-}" ]]; then
     _out+=("TF_DS_LOOP_DIR=/loop" "TF_DS_LOOP=${LOOP_PASSES:-2}")
+    [[ -z "${LOOP_MODE:-}" ]] || _out+=("TF_DS_LOOP_MODE=$LOOP_MODE")
     [[ -z "${LOOP_ZERO:-}" ]] || _out+=("TF_DS_LOOP_ZERO=$LOOP_ZERO")
     [[ -z "${LOOP_CD_OMEGA:-}" ]] || _out+=("TF_DS_LOOP_CD_OMEGA=$LOOP_CD_OMEGA")
     [[ -z "${LOOP_CD_REF:-}" ]] || _out+=("TF_DS_LOOP_CD_REF=$LOOP_CD_REF")

@@ -10,6 +10,7 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 
 - **Recurrent-Depth Core (`layers 24–35`):** Runs the middle 12 transformer layers for **`T=2` or `T=3` passes** per token with learned per-stream entry gates (`entry.safetensors`, rank `128`) and low-rank residual adapters (`rank=16`, `scale=2.0`) on core (`L24–35`) + 2 coda layers (`L36–37`), keeping readout layers **`L38–39` frozen** so DeepSeek's `DSpark` speculative drafter and `<think>` closing remain intact.
 - **Zero-Training LoopCD (`LOOP_CD_OMEGA=0.15`):** Hidden-state contrastive decoding (`arXiv:2610.02185`) between pass 3 and pass 2 boosts hard coding/reasoning accuracy while reducing median output length.
+- **Adaptive Per-Request Effort Gating (`0901`, `LOOP_MODE=effort`):** Loops (`T=3 + LoopCD`) only on `high` / `xhigh` / `max` reasoning effort (`~65.5 tok/s` warm code), while `none` / `low` / `medium` and non-thinking requests run straight through stock `T=1` (`102–112 tok/s`) with isolated prefix KV caches and two-rank lockstep switching. Also supports `LOOP_MODE=effort_think` (auto-gearshifts to `T=1` after `</think>`), `auto`, `think`, and `always`.
 - **Full 2× DGX Spark Stack (`v1.5.1`):** Dual-rail 200 GbE RoCE (`ext-verbs/TD inline`), `1,048,576`-token (1M) native context across 4 slots, Engram `io_uring` hardening, `skip_ix` L2 prefetch inside looped passes, GPU vision sidecar, and `262K` default `max_tokens`.
 
 ---
@@ -28,7 +29,8 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 | ↳ **LCB v6 LeetCode (`9` items)** | `9/9` (`100%`) | `8/9` (`88.9%`) | **`9/9` (`100%`)** | `—` |
 | ↳ **LCB v6 Median Tokens (all 33)** | `10,483` | `10,360` | **`9,855`** | **`-6.0%` fewer tokens** |
 | **`Agentic19` (8K cap, 4 slots)** | `12/19` (`63.2%`) | `11/19` (`57.9%`) | — | Statistical tie (`-1,643` total toks) |
-| **Single-Stream Decode (warm)** | `~65–85 tok/s` | `46–52 tok/s` | **`~46–52 tok/s`** | `3×` passes through `L24–35` |
+| **Single-Stream Code (`T=1`, `off`/`low`/`med`)** | `~102–112 tok/s` | `46–52 tok/s` (`always`) | **`102–112 tok/s`** (`LOOP_MODE=effort`) | Full stock speed preserved |
+| **Single-Stream Code (`T=3`, `high`/`max`)** | `~102–112 tok/s` | `46–52 tok/s` | **`~65.5 tok/s`** (`v1.5.1` graphed) | `3×` passes through `L24–35` |
 
 ---
 
@@ -47,15 +49,16 @@ curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/mai
 # 3. Configure scripts/local.sh (copy from scripts/local.sh.example) and build once
 ./scripts/prepare.sh
 
-# 4. Launch at T=3 with LoopCD (omega=0.15) and 1M context
+# 4. Launch at T=3 + LoopCD (omega=0.15) on high/max effort, stock T=1 speed otherwise
 POOL_TOKENS=1048576 \
 LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
 LOOP_PASSES=3 \
+LOOP_MODE=effort \
 LOOP_CD_OMEGA=0.15 \
 ./start.sh
 ```
 
-To persist these defaults across restarts, add `POOL_TOKENS=1048576`, `LOOP_DIR=...`, `LOOP_PASSES=3`, and `LOOP_CD_OMEGA=0.15` to `scripts/local.sh`.
+To persist these defaults across restarts, add `POOL_TOKENS=1048576`, `LOOP_DIR=...`, `LOOP_PASSES=3`, `LOOP_MODE=effort`, and `LOOP_CD_OMEGA=0.15` to `scripts/local.sh`.
 
 ---
 

@@ -1,0 +1,493 @@
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index 2a130046..be26019c 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -65,6 +65,8 @@ pub const Request = struct {
+     loop_guard: bool = false,
+     /// With ``loop_guard``: the reply ends where the guard fires, with no forced close and no answer after it.
+     loop_stop: bool = false,
++    /// Per-request recurrent-depth loop policy (TF_DS_LOOP_MODE): 0=always, 1=off (T=1), 2=think_only.
++    loop_policy: u8 = 0,
+     /// The prompt row (the assistant header's last) where routed lessons decide whether they act (null: none acts).
+     decide: ?u32 = null,
+     /// The model as shipped: no learned neuron acts on its rows, no prompt state is kept or reused (a lesson's writer).
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index 5518b71a..b2df7c5a 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -121,6 +121,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .prompt_logprobs = r.prompt_logprobs,
+         .loop_guard = r.loop_guard,
+         .loop_stop = r.loop_stop,
++        .loop_policy = r.loop_policy,
+         .chunks = if (memory_active) &.{} else if (handoff) &job.cut else r.chunks,
+         .message_starts = if (memory_active) &.{} else r.message_starts,
+         .history_len = if (memory_active) 0 else r.history_len,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 2c8de5a6..46f639dd 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -140,6 +140,7 @@ pub const Spec = struct {
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+     loop_stop: bool = false, // with loop_guard: finish where it fires instead of forcing the close
++    loop_policy: u8 = 0, // per-request recurrent-depth policy: 0=always, 1=off (T=1), 2=think_only
+     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
+     message_starts: []const u32 = &.{}, // where each templated message begins (api.Request.message_starts); not a cut
+     history_len: u32 = 0, // prompt prefix lengths a backend may keep for a later turn: the rendered history,
+@@ -183,6 +184,7 @@ pub const Stream = struct {
+     think_seen: bool = false, // the think block's length is in srpt's estimate of how long reasoning runs
+     loop_guard: bool,
+     loop_stop: bool = false,
++    loop_policy: u8 = 0,
+     loop_period: ?u32 = null,
+     long_loop: long_loop.Index = .{}, // the reasoning's runs, for passages repeated verbatim (long_loop.zig)
+     chunks: []const u32,
+@@ -286,10 +288,11 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0) or (spec.loop_policy == 2 and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
++            .loop_policy = spec.loop_policy,
+             .chunks = spec.chunks,
+             .message_starts = spec.message_starts,
+             .history_len = spec.history_len,
+@@ -551,6 +554,15 @@ pub const Stream = struct {
+         if (s.force.items.len == 0) return null;
+         return s.force.orderedRemove(0);
+     }
++
++    /// Whether this stream wants recurrent-depth looping (0=always, 1=off, 2=think_only).
++    pub fn wantsLoop(s: *const Stream) bool {
++        return switch (s.loop_policy) {
++            1 => false,
++            2 => s.think_open,
++            else => true,
++        };
++    }
+ };
+ 
+ test {
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index 33ab5987..a6c59fde 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -233,7 +233,7 @@ pub const Batch = struct {
+         try k.dev.syncTables();
+         pt.mark(.tables);
+         const s = b.settings;
+-        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow) };
++        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow), .loop_depth = f.opts.loop_depth };
+         const prog = try b.program(key, s);
+         const cs = prog.calls;
+         pt.mark(.program);
+@@ -297,7 +297,8 @@ pub const Batch = struct {
+             for (parts, 0..) |sp, pi| {
+                 if (sp[0] == sp[1]) continue;
+                 b.span = sp;
+-                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = if (at == null) 0 else @intCast(pi + 1) };
++                const part: u8 = if (at == null) 0 else @intCast(pi + 1);
++                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = part, .loop_depth = if (part == 1) 1 else key.loop_depth };
+                 const t0 = ph.nowNs();
+                 const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
+                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 8a053de6..b84377c8 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -356,6 +356,7 @@ pub const Model = struct {
+         if (loop_env.enabled()) {
+             const rt = try @import("loop_runtime.zig").Runtime.open(gpa, io, &m.driver, m.stream, &m.kernels, &m.cfg, m.tcfg.rank, world, loop_env);
+             m.f.loop = rt;
++            m.f.base_loop_depth = loop_env.depth;
+             m.f.opts.loop_depth = loop_env.depth;
+             m.f.opts.loop_core_start = rt.core_start;
+             m.f.opts.loop_core_end = rt.core_end;
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index 3eb1d42f..d014bce4 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -83,6 +83,8 @@ pub const Target = struct {
+         missed: ?*const fn (ptr: *anyopaque, slot: u32) ?sessions.store.Miss = null,
+         /// Committed rows' taps for positions [start, start + rows), in order; null: not kept. null fn: none kept.
+         history: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?Taps = null,
++        /// Per-round recurrent-depth loop toggle (true = configured T, false = stock T=1); null: no loop support.
++        set_loop: ?*const fn (ptr: *anyopaque, active: bool) anyerror!void = null,
+     };
+ 
+     /// The target keeps committed rows' taps, so the drafter may take a plain round's rows later (`history`).
+@@ -94,6 +96,10 @@ pub const Target = struct {
+         return if (t.vtable.history) |f| f(t.ptr, slot, start, rows) else null;
+     }
+ 
++    pub fn setLoop(t: Target, active: bool) !void {
++        if (t.vtable.set_loop) |f| return f(t.ptr, active);
++    }
++
+     /// The slot's prompt images for its next `prefill`; error.NoImages when the target has no image path.
+     pub fn setImages(t: Target, slot: u32, images: []const lanes.stream.Image) !void {
+         return (t.vtable.images orelse return error.NoImages)(t.ptr, slot, images);
+diff --git a/zig/src/families/deepseek_v41/draft/lane_steps.zig b/zig/src/families/deepseek_v41/draft/lane_steps.zig
+index b306a12c..35bd197a 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_steps.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_steps.zig
+@@ -14,6 +14,7 @@ pub fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
+     const rows: u64 = @max(1, if (max_rows > 0) max_rows else x.opts.step_rows);
+     try x.settle();
+     const end = spanEnd(s, st.len + rows);
++    try x.target.setLoop(s.wantsLoop());
+     if (ids.len > end) {
+         try x.target.piece(st.slot, ids, st.len, end, false);
+         st.len = end;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 83b4aba4..c93355c8 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -203,6 +203,7 @@ pub const Lanes = struct {
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
++        try x.target.setLoop(s.wantsLoop());
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+         if (x.target.lastMiss(slot)) |m| s.cache_why = iface.Target.missWhy(m);
+@@ -241,6 +242,7 @@ pub const Lanes = struct {
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
++        try x.target.setLoop(s.wantsLoop());
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
+@@ -251,6 +253,7 @@ pub const Lanes = struct {
+         const x = self(ptr);
+         const st = try x.get(s);
+         try x.settle();
++        try x.target.setLoop(s.wantsLoop());
+         return x.target.piece(st.slot, s.prompt(), start, end, save);
+     }
+ 
+@@ -258,8 +261,24 @@ pub const Lanes = struct {
+     fn roundPieces(ptr: *anyopaque, list: []const be.Backend.Piece) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
++        if (list.len == 0) return;
+         var ps: [16]iface.Target.Piece = undefined;
+         if (list.len > ps.len) return error.TooManySlots;
++        const first_want = list[0].stream.wantsLoop();
++        var mixed = false;
++        for (list) |p| if (p.stream.wantsLoop() != first_want) {
++            mixed = true;
++            break;
++        };
++        if (mixed) {
++            for (list) |p| {
++                const st = try x.get(p.stream);
++                try x.target.setLoop(p.stream.wantsLoop());
++                try x.target.piece(st.slot, p.stream.prompt(), p.start, p.end, p.save);
++            }
++            return;
++        }
++        try x.target.setLoop(first_want);
+         for (list, ps[0..list.len]) |p, *q| {
+             const st = try x.get(p.stream);
+             q.* = .{ .slot = st.slot, .ids = p.stream.prompt(), .start = p.start, .end = p.end, .save = p.save };
+@@ -271,8 +290,24 @@ pub const Lanes = struct {
+     fn roundFinals(ptr: *anyopaque, streams: []const *Stream) anyerror!void {
+         const x = self(ptr);
+         try x.settle();
++        if (streams.len == 0) return;
+         var fs: [16]iface.Target.Final = undefined;
+         if (streams.len > fs.len) return error.TooManySlots;
++        const first_want = streams[0].wantsLoop();
++        var mixed = false;
++        for (streams) |s| if (s.wantsLoop() != first_want) {
++            mixed = true;
++            break;
++        };
++        if (mixed) {
++            for (streams) |s| {
++                var one = [_]iface.Target.Final{.{ .slot = (try x.get(s)).slot, .ids = s.prompt() }};
++                try x.target.setLoop(s.wantsLoop());
++                try x.target.runReplays(&one);
++            }
++            return;
++        }
++        try x.target.setLoop(first_want);
+         for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
+         return x.target.runReplays(fs[0..streams.len]);
+     }
+@@ -284,6 +319,7 @@ pub const Lanes = struct {
+         try x.settle();
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
++        try x.target.setLoop(s.wantsLoop());
+         const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
+         return x.finished(st, ids, pick);
+     }
+@@ -295,6 +331,7 @@ pub const Lanes = struct {
+         try x.settle();
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
++        try x.target.setLoop(s.wantsLoop());
+         if (try x.target.tail(st.slot, ids, s.sampling, ids.len)) |first_| {
+             try x.finished(st, ids, first_);
+             return false;
+@@ -341,6 +378,7 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.clear(); // an undrafted window: no speculation
+         var choice: [1]u32 = undefined;
+         var out = [_][]u32{&choice};
++        try x.target.setLoop(s.wantsLoop());
+         try x.target.window(&.{.{ .slot = st.slot, .start = st.len, .tokens = &token, .parents = null, .draws = &.{position}, .sampling = s.sampling }}, &out);
+         st.base = st.len;
+         st.len += 1;
+@@ -387,6 +425,12 @@ pub const Lanes = struct {
+             @memcpy(o.drafts, tokens[1..]);
+         }
+         if (x.spec != null) x.armSpec(windows, segs);
++        var any_loop = false;
++        for (windows) |w| if (w.stream.wantsLoop()) {
++            any_loop = true;
++            break;
++        };
++        try x.target.setLoop(any_loop);
+         try x.target.window(segs, choices);
+         for (windows) |w| {
+             const st = try x.get(w.stream);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 033df25c..73bb55a3 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -137,6 +137,8 @@ pub const Forward = struct {
+     sampler: ?Sampler = null,
+     /// recurrent-depth loop adapter runtime (TF_DS_LOOP_DIR / TF_DS_LOOP, loop_runtime.zig)
+     loop: ?*@import("loop_runtime.zig").Runtime = null,
++    /// Configured recurrent-depth pass count when looping is active (1 when no adapter loaded).
++    base_loop_depth: u8 = 1,
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index 14a5da87..eb009384 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -87,6 +87,16 @@ pub const op_grammar: i64 = 28;
+ /// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered (ops 64-67: calib)
+ pub const op_calib_mark: i64 = 64;
+ pub const op_calib_gather: i64 = 65;
++/// 90: [op, depth] switch active recurrent-depth loop_depth (1=stock, 2..3=looped) symmetrically across all ranks.
++pub const op_loop_depth: i64 = 90;
++
++/// Set active recurrent-depth pass count in lockstep across all ranks (no-op if unchanged or no loop loaded).
++pub fn setLoopDepth(f: *Forward, active: bool) !void {
++    const target: u8 = if (active and f.base_loop_depth > 1) f.base_loop_depth else 1;
++    if (f.opts.loop_depth == target) return;
++    if (f.leads()) try f.link.?.send(&.{ op_loop_depth, @intCast(target) });
++    f.opts.loop_depth = target;
++}
+ 
+ /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
+ pub fn calibMark(f: *Forward) !u64 {
+@@ -284,6 +294,10 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             if (msg.len != 2 or msg[1] < 0) return error.BadPlan;
+             try f.followCalib(@intCast(msg[1]));
+         },
++        op_loop_depth => {
++            if (msg.len != 2 or msg[1] < 1 or msg[1] > 3) return error.BadPlan;
++            f.opts.loop_depth = @intCast(msg[1]);
++        },
+         op_stop => return true,
+         op_sess_save => {
+             const x = f.sess orelse return error.BadPlan;
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 3dff7406..2770448f 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -54,7 +54,7 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     const n: u32 = @intCast(ids.len);
+     const limit: u64 = @intCast(f.opts.limit);
+     if (n > g.rows_max or f.slot.pos + n > limit) return false;
+-    const key: graphs.Key = .{ .rows = n, .ctx = graphs.bucketOf(f.slot.pos + n - 1, g.settings.bucket, g.settings.grow) };
++    const key: graphs.Key = .{ .rows = n, .ctx = graphs.bucketOf(f.slot.pos + n - 1, g.settings.bucket, g.settings.grow), .loop_depth = f.opts.loop_depth };
+     const prog = try g.program(f, key);
+     const cs = prog.calls;
+     if (graphs.audit(cs) != null) return false;
+@@ -87,9 +87,9 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     var outcome: graphs.gc.Outcome = .replayed;
+     if (at) |i| {
+         g.span = .{ 0, i };
+-        const o1 = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 1 }, r.stream, fp, .{ .ctx = f, .run = graphBody });
++        const o1 = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 1, .loop_depth = 1 }, r.stream, fp, .{ .ctx = f, .run = graphBody });
+         g.span = .{ i, cs.len };
+-        outcome = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 2 }, r.stream, fp, .{ .ctx = f, .run = graphBody });
++        outcome = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 2, .loop_depth = key.loop_depth }, r.stream, fp, .{ .ctx = f, .run = graphBody });
+         if (o1 == .captured) outcome = .captured;
+     } else {
+         g.span = .{ 0, cs.len };
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index d79930d0..0be97b69 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -110,7 +110,8 @@ pub fn bucketEnd(b: u32, size: u64, limit: u64, grow: f64) u64 {
+ }
+ 
+ /// `part`: 0 a whole window; 1 / 2 its head / tail graph (TF_DSV41_ROUND_GRAPH=split, round_graph.zig)
+-pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0 };
++/// `loop_depth`: active recurrent-depth pass count (1 = stock, 2..3 = looped; part 1 always shares depth 1).
++pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0, loop_depth: u8 = 1 };
+ 
+ pub const Cache = gc.Cache(Key);
+ 
+diff --git a/zig/src/families/deepseek_v41/loop_runtime.zig b/zig/src/families/deepseek_v41/loop_runtime.zig
+index 4e8b55f2..97b6e08e 100644
+--- a/zig/src/families/deepseek_v41/loop_runtime.zig
++++ b/zig/src/families/deepseek_v41/loop_runtime.zig
+@@ -6,6 +6,7 @@
+ //!   TF_DS_LOOP_ZERO      "1" zeroes entry gates (gs, gm) and all LoRA B matrices for bit-exact Gate 0B identity proof
+ //!   TF_DS_LOOP_CD_OMEGA  LoopCD-Hidden extrapolation weight (f32, default 0.0 = off, e.g. 0.15)
+ //!   TF_DS_LOOP_CD_REF    LoopCD-Hidden reference pass: "prev" (default) or "first"
++//!   TF_DS_LOOP_MODE      Per-request gating: "always" (default), "effort", "effort_think", "auto", "think"
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -29,6 +30,7 @@ pub const EnvConfig = struct {
+     zero: bool = false,
+     cd_omega: f32 = 0.0,
+     cd_ref_first: bool = false,
++    mode: []const u8 = "always",
+ 
+     pub fn fromEnv() !EnvConfig {
+         const env = @import("sys").environment;
+@@ -63,6 +65,14 @@ pub const EnvConfig = struct {
+                 return error.BadLoopCdRef;
+             }
+         }
++        if (env.Process.get(.{}, "TF_DS_LOOP_MODE")) |raw| {
++            const m = std.mem.trim(u8, raw, " \t");
++            if (m.len > 0) {
++                if (!std.mem.eql(u8, m, "always") and !std.mem.eql(u8, m, "effort") and !std.mem.eql(u8, m, "effort_think") and !std.mem.eql(u8, m, "auto") and !std.mem.eql(u8, m, "think"))
++                    return error.BadLoopMode;
++                out.mode = m;
++            }
++        }
+         if (out.depth > 1 and out.dir == null) return error.MissingLoopAdapterDir;
+         return out;
+     }
+@@ -287,12 +297,13 @@ pub const Runtime = struct {
+         try weights_buf.upload(0, host_weights);
+         try stream.synchronize();
+         log.info(
+-            "rank {d}/{d} loaded {s}: depth={d} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
++            "rank {d}/{d} loaded {s}: depth={d} mode={s} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
+             .{
+                 rank,
+                 world,
+                 dir,
+                 env_cfg.depth,
++                env_cfg.mode,
+                 rt.core_start,
+                 rt.core_end,
+                 rt.core_end,
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ac9df026..3e01072a 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -135,7 +135,11 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks, .set_loop = setLoop };
++
++    fn setLoop(p: *anyopaque, active: bool) anyerror!void {
++        return @import("forward_follow.zig").setLoopDepth(self_(p).f, active);
++    }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+         const t = self_(p);
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 958f602e..d58c2587 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -381,6 +381,41 @@ test "effortBudget and resolveThinkingBudget: zero inherits effort/global defaul
+     try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+ }
+ 
++fn isHighEffort(effort: ?[]const u8) bool {
++    const e = effort orelse return false;
++    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
++}
++
++fn isLowEffort(effort: ?[]const u8) bool {
++    const e = effort orelse return false;
++    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
++}
++
++fn loopRuntimeActive() bool {
++    const raw = std.c.getenv("TF_DS_LOOP_DIR") orelse return false;
++    return std.mem.span(raw).len > 0;
++}
++
++/// Resolves per-request loop_policy (0=always, 1=off/T=1, 2=think_only) from TF_DS_LOOP_MODE.
++fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
++    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
++    const mode = std.mem.trim(u8, std.mem.span(raw), " \t");
++    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
++    if (std.mem.eql(u8, mode, "auto")) {
++        return if (!thinking or isLowEffort(effort)) 1 else 0;
++    }
++    if (std.mem.eql(u8, mode, "effort")) {
++        return if (thinking and isHighEffort(effort)) 0 else 1;
++    }
++    if (std.mem.eql(u8, mode, "think")) {
++        return if (!thinking or isLowEffort(effort)) 1 else 2;
++    }
++    if (std.mem.eql(u8, mode, "effort_think")) {
++        return if (thinking and isHighEffort(effort)) 2 else 1;
++    }
++    return 0;
++}
++
+ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
+     const a = cx.a;
+     var input = initial;
+@@ -499,10 +534,16 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+             if (pred_ids.items.len > 0) request.prediction = pred_ids.items;
+         }
+     }
++    const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
++    request.loop_policy = resolveLoopPolicy(thinking, requested_effort);
+     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
+-    if (salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), salt);
++    const effective_salt: u64 = if (loopRuntimeActive() and request.loop_policy == 1 and srv.info.cache_salt)
++        (salt ^ @as(u64, 0x4c4f4f50_5431_0001))
++    else
++        salt;
++    if (effective_salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), effective_salt);
+     request.salted = salt != 0;
+-    request.cache_salt = salt;
++    request.cache_salt = effective_salt;
+     request.keep_s = input.keep_seconds;
+     var handoff_why: []const u8 = ""; // kv_transfer_params.mcdma_handoff: the state is exported, one token drawn
+     request.handoff = @import("handoff_param.zig").parse(f, &handoff_why) catch return cx.refuse(handoff_why);
+@@ -514,7 +555,6 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+     errdefer srv.release(false, request);
+     if (reasoning) {
+         const budget_field = f.get("thinking_budget");
+-        const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
+         const budget: u32 = resolveThinkingBudget(srv.config, budget_field, requested_effort) catch
+             return cx.refuse("thinking_budget must be an integer from 0 to 4294967295, or null");
+         if (budget > 0 and !srv.info.capability(.thinking_budget))
+@@ -525,6 +565,8 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+             if (budget > 0) request.think_budget = budget;
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
++        } else if (request.loop_policy == 2 and srv.think_close_end != null) {
++            request.think_end = srv.think_close_end;
+         }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+         // The answer quota is separate only on engines that enforce it.
