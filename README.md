@@ -4,6 +4,8 @@
   <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.1`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)**. See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
+
 ## Verified Benchmarks — Looped `v41-1214` vs Stock `1214-DERISKED`
 
 Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE `v1.5.1`, `DSpark` drafts on, `1M` context, `4` slots, identical `temp=1.0`, `seed=42`):
