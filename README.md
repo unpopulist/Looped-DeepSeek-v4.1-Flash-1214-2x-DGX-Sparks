@@ -1,23 +1,10 @@
+<h1 align="center">Looped DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
+
 <p align="center">
   <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
-> **Recurrent-Depth LoopLoRA Edition (`loop` branch, rebased on MiaAI-Lab `v1.5.1`):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)**. See **[`LOOP.md`](./LOOP.md)** for benchmarks, quickstart, and credits, and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
-
----
-
-<h1 align="center">DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
-
-<p align="center">
-  <img src=".github/hero.webp" alt="DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks" width="100%" />
-</p>
-
-<p align="center">
-  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
-  <br><br>
-  <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-  <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-</p>
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.1`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)**. See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
 
 Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0118`).
 
