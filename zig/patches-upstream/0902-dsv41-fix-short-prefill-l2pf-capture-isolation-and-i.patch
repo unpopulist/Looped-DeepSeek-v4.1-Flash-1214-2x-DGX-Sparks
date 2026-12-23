@@ -1,0 +1,276 @@
+From 5dd56d3bb8c4c53c6f722c61cedddfa1fb97bc48 Mon Sep 17 00:00:00 2001
+From: unpopulist <321953342+unpopulist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 20:43:11 -0600
+Subject: [PATCH 902/903] dsv41: fix short-prefill l2pf capture isolation and
+ isolate graph failures per key
+
+---
+ zig/src/core/contract/dsv41_pending_2.zig     |  7 +++
+ zig/src/cuda/graph_cache.zig                  | 46 +++++++++++++++++--
+ zig/src/families/deepseek_v41/batch_graph.zig |  2 +-
+ .../deepseek_v41/catalog_geometry.zig         |  3 ++
+ .../families/deepseek_v41/forward_graph.zig   |  2 +-
+ zig/src/families/deepseek_v41/longpf.zig      |  2 +
+ zig/src/families/deepseek_v41/run.zig         | 22 +++++++++
+ 7 files changed, 77 insertions(+), 7 deletions(-)
+
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 25477c5a..2e2013fc 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -367,4 +367,11 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_0", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_0", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_1", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_1", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_2", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_2", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_entry_prep", .image = "dsv41_glue", .symbol = "dsv41_loop_entry_prep", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_entry_apply", .image = "dsv41_glue", .symbol = "dsv41_loop_entry_apply", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_cd_hidden", .image = "dsv41_glue", .symbol = "dsv41_loop_cd_hidden", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_swiglu_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_swiglu_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16_to_f32", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16_to_f32", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_f32_to_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_f32_to_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+ };
+diff --git a/zig/src/cuda/graph_cache.zig b/zig/src/cuda/graph_cache.zig
+index c24f3bfe..74a24199 100644
+--- a/zig/src/cuda/graph_cache.zig
++++ b/zig/src/cuda/graph_cache.zig
+@@ -36,6 +36,7 @@ pub const Settings = struct {
+     max: u32 = 48, // graphs held at most
+     min_keep: u32 = 8, // under the memory floor the cache evicts down to this many, then stops capturing
+     hold: bool = false, // under the floor a miss runs eagerly with no eviction: held graphs cost next to no memory
++    isolate_failures: bool = false, // a failed capture blacklists that key symmetrically across ranks instead of dropping all graphs
+ 
+     /// These settings under the operator's TF_GRAPH_CACHE value: `0` or `off` runs every step eagerly; else unchanged.
+     pub fn operator(s: Settings, value: ?[]const u8) Settings {
+@@ -48,7 +49,7 @@ pub const Settings = struct {
+     /// What a cache runs with: the operator's value, min_keep under max (0 with hold), and every off cache one value.
+     pub fn effective(s: Settings, value: ?[]const u8) Settings {
+         var out = s.operator(value);
+-        if (!out.on or out.max == 0) return .{ .on = false, .max = 0, .min_keep = 0, .hold = false };
++        if (!out.on or out.max == 0) return .{ .on = false, .max = 0, .min_keep = 0, .hold = false, .isolate_failures = false };
+         out.min_keep = if (out.hold) 0 else @min(out.min_keep, out.max);
+         return out;
+     }
+@@ -63,7 +64,7 @@ pub const Settings = struct {
+         const e = s.effective(null);
+         var out: [10]u8 = undefined;
+         out[0] = @intFromBool(e.on);
+-        out[1] = @intFromBool(e.hold);
++        out[1] = @as(u8, @intFromBool(e.hold)) | (@as(u8, @intFromBool(e.isolate_failures)) << 1);
+         std.mem.writeInt(u32, out[2..6], e.max, .little);
+         std.mem.writeInt(u32, out[6..10], e.min_keep, .little);
+         return out;
+@@ -92,15 +93,16 @@ pub fn Cache(comptime Key: type) type {
+         meter: ?*const fn () ?f64 = null, // MemAvailable now in GiB, to log a capture's cost; null: not measured
+         name: []const u8 = "graphs", // the cache's name in its log lines and snapshot
+         entries: std.AutoArrayHashMapUnmanaged(Key, Entry) = .empty,
++        failed_keys: std.AutoArrayHashMapUnmanaged(Key, void) = .empty,
+         cap: u32,
+         tick: u64 = 0,
+         fingerprint: ?u64 = null,
+-        failed: bool = false, // a capture failed on some rank: eager from here on
++        failed: bool = false, // a capture failed on some rank: eager from here on (when !isolate_failures)
+         under: bool = false, // the last miss met no room on some rank
+         under_eager: u64 = 0, // eager steps since `under` began
+         slot: ?usize = null, // this cache's registry slot, claimed at its first step; null: every slot taken
+         claimed: bool = false,
+-        stats: struct { replayed: u64 = 0, captured: u64 = 0, eager: u64 = 0, evicted: u64 = 0, dropped: u64 = 0, floor_hits: u64 = 0, capture_mib: f64 = 0 } = .{},
++        stats: struct { replayed: u64 = 0, captured: u64 = 0, eager: u64 = 0, evicted: u64 = 0, dropped: u64 = 0, floor_hits: u64 = 0, capture_failures: u64 = 0, capture_mib: f64 = 0 } = .{},
+ 
+         /// The cache with `settings.fromEnv()`: every rank sharing an `agree` must hold an equal `Settings.digest`.
+         pub fn init(gpa: std.mem.Allocator, engine: Engine, settings: Settings) Self {
+@@ -113,6 +115,7 @@ pub fn Cache(comptime Key: type) type {
+             if (c.slot) |i| registry.release(i);
+             c.dropAll();
+             c.entries.deinit(c.gpa);
++            c.failed_keys.deinit(c.gpa);
+         }
+ 
+         pub fn count(c: *const Self) usize {
+@@ -128,6 +131,7 @@ pub fn Cache(comptime Key: type) type {
+             for (c.entries.values()) |e| c.engine.free(c.engine.ctx, e.exec);
+             c.stats.dropped += c.entries.count();
+             c.entries.clearRetainingCapacity();
++            c.failed_keys.clearRetainingCapacity();
+         }
+ 
+         fn agreed(c: *Self, ok: bool) !bool {
+@@ -186,6 +190,7 @@ pub fn Cache(comptime Key: type) type {
+             if (c.fingerprint != null and c.fingerprint.? != fingerprint) c.dropAll();
+             c.fingerprint = fingerprint;
+             c.tick += 1;
++            if (c.settings.isolate_failures and c.failed_keys.contains(key)) return c.eager(stream, body);
+             if (c.entries.getPtr(key)) |e| {
+                 e.used = c.tick;
+                 // refresh mode: every rank records this step and votes, so a failed record sends all to eager together
+@@ -206,7 +211,8 @@ pub fn Cache(comptime Key: type) type {
+                 return .replayed;
+             }
+             // a miss: room on every rank (a host map that cannot grow is none), else shed a quarter and lower the cap
+-            const reserved = if (c.entries.ensureUnusedCapacity(c.gpa, 1)) |_| true else |_| false;
++            const reserved = (if (c.entries.ensureUnusedCapacity(c.gpa, 1)) |_| true else |_| false) and
++                (!c.settings.isolate_failures or if (c.failed_keys.ensureUnusedCapacity(c.gpa, 1)) |_| true else |_| false);
+             const room_here = reserved and (if (c.room) |f| f() else true);
+             if (!try c.agreed(room_here)) {
+                 c.underFloor(room_here);
+@@ -238,6 +244,11 @@ pub fn Cache(comptime Key: type) type {
+             var owned = exec; // freed here until the map holds it, so a failed agreement cannot leak it
+             defer if (owned) |x| c.engine.free(c.engine.ctx, x);
+             if (!try c.agreed(exec != null)) {
++                c.stats.capture_failures += 1;
++                if (c.settings.isolate_failures) {
++                    c.failed_keys.putAssumeCapacity(key, {});
++                    return c.eager(stream, body);
++                }
+                 c.failed = true;
+                 c.dropAll();
+                 return c.eager(stream, body);
+@@ -427,6 +438,31 @@ test "graph cache: a capture failing on another rank turns graphs off here too"
+     try std.testing.expectEqual(@as(u32, 2), r.n);
+ }
+ 
++test "graph cache: isolate_failures keeps healthy graphs alive across asymmetric capture failure" {
++    var f: Fake = .{};
++    var r: Ran = .{};
++    // key 1: room=true, cap=true; key 2: room=true, cap=false (peer fails); key 3: room=true, cap=true; fp=8 key 2: room=true, cap=true
++    var peer: Peer = .{ .theirs = &.{ true, true, true, false, true, true, true, true } };
++    var c = Cache(u32).init(std.testing.allocator, f.engine(), .{ .isolate_failures = true });
++    c.agree = peer.agree();
++    defer c.deinit();
++    try std.testing.expectEqual(Outcome.captured, try c.run(1, no_stream, 7, r.body()));
++    try std.testing.expectEqual(Outcome.eager, try c.run(2, no_stream, 7, r.body()));
++    try std.testing.expect(!c.failed);
++    try std.testing.expectEqual(@as(u64, 1), c.stats.capture_failures);
++    try std.testing.expectEqual(@as(u32, 1), f.live); // key 1 stays alive!
++    // repeating failed key 2 runs eagerly with zero peer collective votes
++    try std.testing.expectEqual(Outcome.eager, try c.run(2, no_stream, 7, r.body()));
++    try std.testing.expectEqual(@as(usize, 4), peer.at);
++    // healthy key 1 continues replaying and new key 3 captures normally
++    try std.testing.expectEqual(Outcome.replayed, try c.run(1, no_stream, 7, r.body()));
++    try std.testing.expectEqual(Outcome.captured, try c.run(3, no_stream, 7, r.body()));
++    try std.testing.expectEqual(@as(u32, 2), f.live);
++    // fingerprint change clears failed_keys so key 2 can recapture cleanly
++    try std.testing.expectEqual(Outcome.captured, try c.run(2, no_stream, 8, r.body()));
++    try std.testing.expectEqual(@as(usize, 8), peer.at);
++}
++
+ var room_flag = true;
+ fn roomFn() bool {
+     return room_flag;
+diff --git a/zig/src/families/deepseek_v41/batch_graph.zig b/zig/src/families/deepseek_v41/batch_graph.zig
+index a061bd32..4bc5abfa 100644
+--- a/zig/src/families/deepseek_v41/batch_graph.zig
++++ b/zig/src/families/deepseek_v41/batch_graph.zig
+@@ -172,7 +172,7 @@ pub const Graphs = struct {
+     pub fn init(g: *Graphs, f: *fwd.Forward, s: graphs.Settings, split: bool) !void {
+         const r = f.runner;
+         g.* = .{ .engine = .{ .d = r.d }, .agreement = try graphs.Agreement.init(r.d, f.comm, r.stream), .cache = undefined };
+-        g.cache = graphs.Cache.init(f.gpa, g.engine.engine(), .{ .on = true, .max = if (split) 2 * s.max else s.max, .hold = s.floor_hold });
++        g.cache = graphs.Cache.init(f.gpa, g.engine.engine(), .{ .on = true, .max = if (split) 2 * s.max else s.max, .hold = s.floor_hold, .isolate_failures = true });
+         g.cache.agree = g.agreement.agree();
+         g.cache.room = graphs.room;
+         g.cache.meter = graphs.meter;
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d6f0de84..844289f5 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -62,6 +62,9 @@ pub fn operators(f: dk.ops.Functions) void {
+         "ds_markov_scores_full", "ds_markov_pack_fp8",   "ds_markov_scores_full_fp8",
+         "vision_fill",           "image_keep",           "image_split",
+         "image_merge",           "ds_compact_final",     "iota_vis",
++        "loop_entry_prep",       "loop_entry_apply",     "loop_cd_hidden",
++        "loop_swiglu_bf16",      "loop_add_bf16",        "loop_add_bf16_to_f32",
++        "loop_f32_to_bf16",
+     }) |name| if (@field(f, name)) |fun| {
+         note(fun, 256, 0, 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 2770448f..49031bc7 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -173,7 +173,7 @@ pub const Graphed = struct {
+         const rg = try (try hooks.roundGraph()).current();
+         if (rg.split) g.split = rg;
+         // `split`: a window's head and tail graphs in one cache of twice the cap (a head is ~1/43 of a window)
+-        g.cache = graphs.Cache.init(f.gpa, g.engine.engine(), .{ .on = true, .max = if (rg.split) 2 * s.max else s.max, .hold = s.floor_hold });
++        g.cache = graphs.Cache.init(f.gpa, g.engine.engine(), .{ .on = true, .max = if (rg.split) 2 * s.max else s.max, .hold = s.floor_hold, .isolate_failures = true });
+         g.cache.agree = g.agreement.agree();
+         g.cache.room = graphs.room;
+         g.cache.meter = graphs.meter;
+diff --git a/zig/src/families/deepseek_v41/longpf.zig b/zig/src/families/deepseek_v41/longpf.zig
+index 57a0ade8..205b1fed 100644
+--- a/zig/src/families/deepseek_v41/longpf.zig
++++ b/zig/src/families/deepseek_v41/longpf.zig
+@@ -163,6 +163,7 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
+     if (s.lazy) |*z| if (z.buf == null and names(cs, lazy_role)) try acquire(z, r);
+     const p = r.prof;
+     if (p) |x| x.beginPrefill();
++    errdefer r.clearOpenForks();
+     for (cs) |*c| {
+         if (p) |x| try x.before(r.stream, c);
+         if (k) |kx| if (kx.blocks.items.len > 0 and readsExchange(c)) {
+@@ -173,6 +174,7 @@ pub fn window(s: *State, gpa: std.mem.Allocator, r: *run.Runner, k: anytype, sta
+         try r.issue(c);
+         if (p) |x| try x.after(r.stream);
+     }
++    try r.join();
+     if (p) |x| try x.end(r.stream);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 1ff0441f..01f78381 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -320,6 +320,24 @@ pub const Runner = struct {
+         if (r.dfr) |d| d.open = false;
+     }
+ 
++    pub fn clearOpenForks(r: *Runner) void {
++        r.dropForks();
++    }
++
++    fn hasOpenFork(r: *const Runner) bool {
++        return (r.l2pf != null and r.l2pf.?.open) or (r.br != null and r.br.?.open) or (r.dfr != null and r.dfr.?.open);
++    }
++
++    /// Joins any stray side-stream fork when eager, or clears uncaptured stale fork flags if already inside stream capture.
++    fn settleOpenForks(r: *Runner) !void {
++        if (!r.hasOpenFork()) return;
++        if (try cuda.graph.captureStatus(r.stream) == .none) {
++            try r.join();
++        } else {
++            r.dropForks();
++        }
++    }
++
+     fn issueOn(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
+         if (c.glue) {
+             const g = r.glue orelse return error.NoGlue;
+@@ -346,6 +364,7 @@ pub const Runner = struct {
+     pub fn window(r: *Runner, cs: []const calls.Call) !void {
+         try r.guard(cs);
+         if ((try syncEach())) return r.windowChecked(cs);
++        try r.settleOpenForks();
+         errdefer r.dropForks(); // a failed window (or capture) leaves no fork for the next one to join
+         const mark = r.markAt(cs);
+         for (cs, 0..) |*c, i| {
+@@ -383,6 +402,8 @@ pub const Runner = struct {
+     }
+ 
+     fn windowChecked(r: *Runner, cs: []const calls.Call) !void {
++        try r.settleOpenForks();
++        errdefer r.dropForks();
+         const mark = r.markAt(cs);
+         for (cs, 0..) |*c, i| {
+             r.issue(c) catch |e| {
+@@ -403,6 +424,7 @@ pub const Runner = struct {
+         const p = r.prof orelse return r.window(cs);
+         try r.guard(cs);
+         if ((try syncEach())) return r.windowChecked(cs);
++        try r.settleOpenForks();
+         p.begin();
+         errdefer r.dropForks();
+         const mark = r.markAt(cs);
+-- 
+2.43.0
+

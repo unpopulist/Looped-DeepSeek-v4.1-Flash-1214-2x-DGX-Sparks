@@ -105,7 +105,7 @@ DRAFTS="${DRAFTS:-1}"
 COMM_BACKEND="${COMM_BACKEND:-roce}"
 GRAPHS="${GRAPHS:-1}"
 # Runtime graph and host program caps (override via recipe names or TF_DSV41_*; 0 disables graphs / keeps all programs).
-GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-24}}"
+GRAPHS_MAX="${GRAPHS_MAX:-${TF_DSV41_GRAPHS_MAX:-36}}"
 PROGRAMS_MAX="${PROGRAMS_MAX:-${TF_DSV41_PROGRAMS_MAX:-64}}"
 DRAFT_GRAPHS_MAX="${DRAFT_GRAPHS_MAX:-${TF_DSV41_DRAFT_GRAPHS_MAX:-}}"
 KV_SPLIT="${KV_SPLIT:-0}"
@@ -115,6 +115,13 @@ KV_SPLIT_EARLY="${KV_SPLIT_EARLY:-1}"
 KV_SPLIT_HISTORY="${KV_SPLIT_HISTORY:-1}"
 FORMS_INPLACE="${FORMS_INPLACE:-1}"
 EXPERT_TOPP="${EXPERT_TOPP-0.85}"
+EXPERT_TOPP_OFF="${EXPERT_TOPP_OFF:-${TF_DSV41_EXPERT_TOPP_OFF:-}}"
+EXPERT_TOPP_T1="${EXPERT_TOPP_T1:-${TF_DSV41_EXPERT_TOPP_T1:-}}"
+EXPERT_TOPP_T2="${EXPERT_TOPP_T2:-${TF_DSV41_EXPERT_TOPP_T2:-}}"
+EXPERT_TOPP_T3="${EXPERT_TOPP_T3:-${TF_DSV41_EXPERT_TOPP_T3:-}}"
+TREE="${TREE:-${TF_DSV41_TREE:-}}"
+TREE_ROWS="${TREE_ROWS:-${TF_DSV41_TREE_ROWS:-}}"
+TREE_DUP_MS="${TREE_DUP_MS:-${TF_DSV41_TREE_DUP_MS:-}}"
 IMAGES_MODE="${IMAGES_MODE:-native}"
 GRAMMAR="${GRAMMAR:-1}"
 SESSIONS="${SESSIONS:-1}"
@@ -519,6 +526,13 @@ dsv41_engine_env() {
     "TF_DSV41_VISION_MAX_ROWS=$VISION_MAX_ROWS"
   )
   [[ -z "$EXPERT_TOPP" ]] || _out+=("TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP")
+  [[ -z "${EXPERT_TOPP_OFF:-}" ]] || _out+=("TF_DSV41_EXPERT_TOPP_OFF=$EXPERT_TOPP_OFF")
+  [[ -z "${EXPERT_TOPP_T1:-}" ]] || _out+=("TF_DSV41_EXPERT_TOPP_T1=$EXPERT_TOPP_T1")
+  [[ -z "${EXPERT_TOPP_T2:-}" ]] || _out+=("TF_DSV41_EXPERT_TOPP_T2=$EXPERT_TOPP_T2")
+  [[ -z "${EXPERT_TOPP_T3:-}" ]] || _out+=("TF_DSV41_EXPERT_TOPP_T3=$EXPERT_TOPP_T3")
+  [[ -z "${TREE:-}" ]] || _out+=("TF_DSV41_TREE=$TREE")
+  [[ -z "${TREE_ROWS:-}" ]] || _out+=("TF_DSV41_TREE_ROWS=$TREE_ROWS")
+  [[ -z "${TREE_DUP_MS:-}" ]] || _out+=("TF_DSV41_TREE_DUP_MS=$TREE_DUP_MS")
   [[ -z "$DRAFT_TEMP_SCALE" ]] || _out+=("TF_DSV41_DRAFT_TEMP_SCALE=$DRAFT_TEMP_SCALE")
   [[ -z "$PREFILL_ROWS" ]] || _out+=("TF_DSV41_PREFILL_ROWS=$PREFILL_ROWS")
   [[ "$PF_4K" != "1" ]] || _out+=("TF_DSV41_PF_4K=1" "TF_DSV41_PF_4K_MEMORY_OK=1")
@@ -620,7 +634,9 @@ dsv41_engine_env() {
     _out+=("TF_DS_LOOP_DIR=/loop" "TF_DS_LOOP=${LOOP_PASSES:-2}")
     [[ -z "${LOOP_MODE:-}" ]] || _out+=("TF_DS_LOOP_MODE=$LOOP_MODE")
     [[ -z "${LOOP_ZERO:-}" ]] || _out+=("TF_DS_LOOP_ZERO=$LOOP_ZERO")
+    [[ -z "${LOOP_HIGH:-}" ]] || _out+=("TF_DS_LOOP_HIGH=$LOOP_HIGH")
     [[ -z "${LOOP_CD_OMEGA:-}" ]] || _out+=("TF_DS_LOOP_CD_OMEGA=$LOOP_CD_OMEGA")
+    [[ -z "${LOOP_CD_T2_OMEGA:-}" ]] || _out+=("TF_DS_LOOP_CD_T2_OMEGA=$LOOP_CD_T2_OMEGA")
     [[ -z "${LOOP_CD_REF:-}" ]] || _out+=("TF_DS_LOOP_CD_REF=$LOOP_CD_REF")
   fi
 }

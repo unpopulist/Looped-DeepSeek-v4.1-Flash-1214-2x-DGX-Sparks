@@ -1,0 +1,277 @@
+From 0b2d36b9699d67ef7fb74ab602ff195b8f79def9 Mon Sep 17 00:00:00 2001
+From: unpopulist <321953342+unpopulist@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:49:36 -0600
+Subject: [PATCH] dsv41: support dynamic lora_rank, 7-site wo_a-free adapters,
+ and sushi lora_round
+
+---
+ .../families/deepseek_v41/loop_adapter.zig    | 103 ++++++++++++++----
+ .../families/deepseek_v41/loop_asset_tool.zig |   2 +-
+ .../families/deepseek_v41/loop_runtime.zig    |  13 ++-
+ 3 files changed, 92 insertions(+), 26 deletions(-)
+
+diff --git a/zig/src/families/deepseek_v41/loop_adapter.zig b/zig/src/families/deepseek_v41/loop_adapter.zig
+index 2f8c4a67..3c623d9e 100644
+--- a/zig/src/families/deepseek_v41/loop_adapter.zig
++++ b/zig/src/families/deepseek_v41/loop_adapter.zig
+@@ -13,24 +13,39 @@ pub const core_end: u32 = 36;
+ const backbone: u32 = 40;
+ pub const entry_rank: usize = 128;
+ pub const lora_rank: usize = 16;
++pub const max_entry_rank: u32 = 512;
++pub const max_lora_rank: u32 = 256;
+ pub const world: u32 = 2;
+-const targets = [_][]const u8{ "shexp_w1", "shexp_w2", "shexp_w3", "wkv", "wo_a", "wo_b", "wq_a", "wq_b" };
++const targets_8 = [_][]const u8{ "shexp_w1", "shexp_w2", "shexp_w3", "wkv", "wo_a", "wo_b", "wq_a", "wq_b" };
++const targets_7 = [_][]const u8{ "shexp_w1", "shexp_w2", "shexp_w3", "wkv", "wo_b", "wq_a", "wq_b" };
+ 
+ const Region = struct {
+     layers: []const u32,
+     adapter_sha256: []const u8,
+     targets: []const []const u8,
+ 
+-    fn valid(r: Region, lo: u32, hi: u32) bool {
+-        if (r.layers.len != hi - lo or r.targets.len != targets.len) return false;
+-        for (r.layers, lo..hi) |got, want| if (got != want) return false;
+-        for (targets) |want| {
+-            for (r.targets) |got| {
++    fn matchesTargets(got_targets: []const []const u8, expected: []const []const u8) bool {
++        if (got_targets.len != expected.len) return false;
++        for (expected) |want| {
++            for (got_targets) |got| {
+                 if (std.mem.eql(u8, got, want)) break;
+             } else return false;
+         }
+         return true;
+     }
++
++    fn hasWoA(r: Region) bool {
++        for (r.targets) |got| {
++            if (std.mem.eql(u8, got, "wo_a")) return true;
++        }
++        return false;
++    }
++
++    fn valid(r: Region, lo: u32, hi: u32) bool {
++        if (r.layers.len != hi - lo) return false;
++        for (r.layers, lo..hi) |got, want| if (got != want) return false;
++        return matchesTargets(r.targets, &targets_8) or matchesTargets(r.targets, &targets_7);
++    }
+ };
+ 
+ const Manifest = struct {
+@@ -51,11 +66,14 @@ const Manifest = struct {
+     adapters: struct { core: Region, coda: Region },
+ 
+     fn check(m: Manifest, cfg: *const Config) !void {
+-        if (!std.mem.eql(u8, m.format, "sushi-dsv41-loop-v1") or !std.mem.eql(u8, m.lora_round, "trainer") or
++        const round_ok = std.mem.eql(u8, m.lora_round, "trainer") or std.mem.eql(u8, m.lora_round, "sushi");
++        if (!std.mem.eql(u8, m.format, "sushi-dsv41-loop-v1") or !round_ok or
+             !std.mem.eql(u32, &m.core, &.{ core_start, core_end }) or
+             m.coda.len == 0 or core_end + m.coda.len > backbone or
+-            m.passes != 3 or m.entry_rank != entry_rank or m.hidden != cfg.hidden or m.hc_mult != cfg.hc_mult or
+-            m.lora_rank != lora_rank or !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control or m.delta_rms_match or
++            m.passes != 3 or m.entry_rank == 0 or m.entry_rank > max_entry_rank or
++            m.hidden != cfg.hidden or m.hc_mult != cfg.hc_mult or
++            m.lora_rank == 0 or m.lora_rank > max_lora_rank or
++            !std.math.isFinite(m.lora_scale) or m.lora_scale <= 0 or m.control or m.delta_rms_match or
+             !m.adapters.core.valid(core_start, core_end) or
+             !m.adapters.coda.valid(core_end, core_end + @as(u32, @intCast(m.coda.len))))
+             return error.UnsupportedLoopAdapter;
+@@ -129,6 +147,10 @@ pub const Adapter = struct {
+     identity: Digest,
+     zero: [2]bool,
+     coda_end: u32 = backbone,
++    entry_rank: u32 = entry_rank,
++    lora_rank: u32 = lora_rank,
++    core_has_wo_a: bool = true,
++    coda_has_wo_a: bool = true,
+     lora_scale: f32 = 2.0,
+ 
+     /// Opens an adapter without a pre-pinned manifest digest (still SHA-256 verifies all safetensors files against loop.json).
+@@ -156,6 +178,10 @@ pub const Adapter = struct {
+         result.identity = pin;
+         result.zero = .{ m.zero_gates.p1, m.zero_gates.p2 };
+         result.coda_end = core_end + @as(u32, @intCast(m.coda.len));
++        result.entry_rank = m.entry_rank;
++        result.lora_rank = m.lora_rank;
++        result.core_has_wo_a = m.adapters.core.hasWoA();
++        result.coda_has_wo_a = m.adapters.coda.hasWoA();
+         result.lora_scale = m.lora_scale;
+         result.entry_file = try openFile(a, io, dir, "entry.safetensors", m.entry_sha256);
+         errdefer result.entry_file.close(io);
+@@ -181,8 +207,8 @@ pub const Adapter = struct {
+     pub fn entry(p: *const Adapter, cfg: *const Config, pass: u32) !Entry {
+         if (pass < 1 or pass > p.zero.len) return error.UnsupportedLoopDepth;
+         var buf: [32]u8 = undefined;
+-        const a = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.a", .{pass}), 2 * cfg.hidden, entry_rank);
+-        const b = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.b", .{pass}), entry_rank, cfg.hidden);
++        const a = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.a", .{pass}), 2 * cfg.hidden, p.entry_rank);
++        const b = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.b", .{pass}), p.entry_rank, cfg.hidden);
+         const gm = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.gm", .{pass}), cfg.hc_mult, cfg.hidden);
+         const gs = try matrix(&p.entry_file, try std.fmt.bufPrint(&buf, "entry.p{d}.gs", .{pass}), cfg.hc_mult, cfg.hidden);
+         return .{ .factor = .{ .a = a, .b = b }, .gm = gm, .gs = gs, .zero = p.zero[pass - 1] };
+@@ -197,10 +223,13 @@ pub const Adapter = struct {
+     /// All mapped factors for one layer (any TP world >= 1).
+     pub fn blockFor(p: *const Adapter, cfg: *const Config, layer: u32, rank: u32, ranks: u32) !Block {
+         if (layer < core_start or layer >= p.coda_end) return error.UnsupportedLoopLayer;
+-        const file = if (layer < core_end) &p.core_file else &p.coda_file;
++        const in_core = layer < core_end;
++        const file = if (in_core) &p.core_file else &p.coda_file;
++        const has_wo_a = if (in_core) p.core_has_wo_a else p.coda_has_wo_a;
+         const specs = try names.blockGroups(cfg, layer, rank, ranks, true);
+         var result: Block = .{};
+         for (specs.items()) |spec| {
++            if (spec.proj == .wo_a and !has_wo_a) continue;
+             const suffix = suffixOf(spec.proj) orelse continue;
+             var prefix_buf: [72]u8 = undefined;
+             const prefix = if (spec.proj == .wo_a)
+@@ -208,8 +237,8 @@ pub const Adapter = struct {
+             else
+                 try std.fmt.bufPrint(&prefix_buf, "blocks.{d}.{s}", .{ layer, suffix });
+             var key: [96]u8 = undefined;
+-            var a = try matrix(file, try std.fmt.bufPrint(&key, "{s}.lora_a", .{prefix}), spec.k, lora_rank);
+-            var b = try matrix(file, try std.fmt.bufPrint(&key, "{s}.lora_b", .{prefix}), lora_rank, spec.n);
++            var a = try matrix(file, try std.fmt.bufPrint(&key, "{s}.lora_a", .{prefix}), spec.k, p.lora_rank);
++            var b = try matrix(file, try std.fmt.bufPrint(&key, "{s}.lora_b", .{prefix}), p.lora_rank, spec.n);
+             switch (spec.split) {
+                 .whole => {},
+                 .row => a = a.slice(.rows, try share(cfg, spec.proj, spec.k, rank, ranks)),
+@@ -236,8 +265,10 @@ pub const Adapter = struct {
+     }
+ 
+     fn checkWeights(p: *const Adapter, cfg: *const Config) !void {
+-        if (p.entry_file.names.count() != 8 or p.core_file.names.count() != (core_end - core_start) * 30 or
+-            p.coda_file.names.count() != (p.coda_end - core_end) * 30) return error.BadLoopTensorCount;
++        const core_per_layer: usize = if (p.core_has_wo_a) 30 else 14;
++        const coda_per_layer: usize = if (p.coda_has_wo_a) 30 else 14;
++        if (p.entry_file.names.count() != 8 or p.core_file.names.count() != (core_end - core_start) * core_per_layer or
++            p.coda_file.names.count() != (p.coda_end - core_end) * coda_per_layer) return error.BadLoopTensorCount;
+         for (1..3) |pass| {
+             const e = try p.entry(cfg, @intCast(pass));
+             const gm_zero = try allZero(e.gm);
+@@ -381,7 +412,7 @@ test "loop admission checks layout and releases all files if the tensor count is
+     const cfg: Config = .{};
+     var core_layers: [12]u32 = undefined;
+     for (&core_layers, core_start..) |*id, layer| id.* = @intCast(layer);
+-    const region: Region = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets };
++    const region: Region = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets_8 };
+     var m: Manifest = .{
+         .format = "sushi-dsv41-loop-v1",
+         .core = .{ core_start, core_end },
+@@ -396,7 +427,7 @@ test "loop admission checks layout and releases all files if the tensor count is
+         .control = false,
+         .zero_gates = .{ .p1 = false, .p2 = false },
+         .entry_sha256 = "unused",
+-        .adapters = .{ .core = region, .coda = .{ .layers = &.{ 36, 37, 38, 39 }, .adapter_sha256 = "unused", .targets = &targets } },
++        .adapters = .{ .core = region, .coda = .{ .layers = &.{ 36, 37, 38, 39 }, .adapter_sha256 = "unused", .targets = &targets_8 } },
+     };
+     try m.check(&cfg);
+     m.adapters.core.layers = core_layers[0..11];
+@@ -447,11 +478,43 @@ test "loop admission accepts v41 2-layer coda (L36..37) and refuses delta_rms_ma
+         .zero_gates = .{ .p1 = false, .p2 = false },
+         .entry_sha256 = "unused",
+         .adapters = .{
+-            .core = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets },
+-            .coda = .{ .layers = &.{ 36, 37 }, .adapter_sha256 = "unused", .targets = &targets },
++            .core = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets_8 },
++            .coda = .{ .layers = &.{ 36, 37 }, .adapter_sha256 = "unused", .targets = &targets_8 },
+         },
+     };
+     try m.check(&cfg);
+     m.delta_rms_match = true;
+     try t.expectError(error.UnsupportedLoopAdapter, m.check(&cfg));
+ }
++
++test "loop admission accepts 7-site wo_a-free r=24 coda4 sushi manifest" {
++    const t = std.testing;
++    const cfg: Config = .{};
++    var core_layers: [12]u32 = undefined;
++    for (&core_layers, core_start..) |*id, layer| id.* = @intCast(layer);
++    var m: Manifest = .{
++        .format = "sushi-dsv41-loop-v1",
++        .core = .{ core_start, core_end },
++        .coda = &.{ 36, 37, 38, 39 },
++        .passes = 3,
++        .entry_rank = 128,
++        .hidden = cfg.hidden,
++        .hc_mult = cfg.hc_mult,
++        .lora_rank = 24,
++        .lora_scale = 2.0,
++        .lora_round = "sushi",
++        .control = false,
++        .delta_rms_match = false,
++        .zero_gates = .{ .p1 = false, .p2 = false },
++        .entry_sha256 = "unused",
++        .adapters = .{
++            .core = .{ .layers = &core_layers, .adapter_sha256 = "unused", .targets = &targets_7 },
++            .coda = .{ .layers = &.{ 36, 37, 38, 39 }, .adapter_sha256 = "unused", .targets = &targets_7 },
++        },
++    };
++    try m.check(&cfg);
++    try t.expect(!m.adapters.core.hasWoA());
++    try t.expect(!m.adapters.coda.hasWoA());
++    m.lora_rank = 0;
++    try t.expectError(error.UnsupportedLoopAdapter, m.check(&cfg));
++}
+diff --git a/zig/src/families/deepseek_v41/loop_asset_tool.zig b/zig/src/families/deepseek_v41/loop_asset_tool.zig
+index 67f20f55..14867658 100644
+--- a/zig/src/families/deepseek_v41/loop_asset_tool.zig
++++ b/zig/src/families/deepseek_v41/loop_asset_tool.zig
+@@ -63,7 +63,7 @@ fn entry(a: std.mem.Allocator, io: std.Io, base: []const u8, dir: []const u8, pi
+     defer a.free(out);
+     const pair = try a.alloc(f32, 2 * hidden);
+     defer a.free(pair);
+-    const mid = try a.alloc(f32, adapter.entry_rank);
++    const mid = try a.alloc(f32, weights.factor.a.cols);
+     defer a.free(mid);
+     const delta = try a.alloc(f32, hidden);
+     defer a.free(delta);
+diff --git a/zig/src/families/deepseek_v41/loop_runtime.zig b/zig/src/families/deepseek_v41/loop_runtime.zig
+index fdcef935..a6b8ed6d 100644
+--- a/zig/src/families/deepseek_v41/loop_runtime.zig
++++ b/zig/src/families/deepseek_v41/loop_runtime.zig
+@@ -184,8 +184,8 @@ pub const Runtime = struct {
+         // First compute total weight bytes to pack into one aligned device buffer.
+         const D: usize = model_cfg.hidden;
+         const hc: usize = model_cfg.hc_mult;
+-        const er: usize = adapter.entry_rank;
+-        const lr: usize = adapter.lora_rank;
++        const er: usize = adp.entry_rank;
++        const lr: usize = adp.lora_rank;
+         var w_total: usize = 0;
+         for (1..3) |_| {
+             w_total = align256(w_total) + 2 * D * er * 4; // a
+@@ -236,8 +236,8 @@ pub const Runtime = struct {
+             .core_start = adapter.core_start,
+             .core_end = adapter.core_end,
+             .coda_end = adp.coda_end,
+-            .lora_rank = adapter.lora_rank,
+-            .entry_rank = adapter.entry_rank,
++            .lora_rank = adp.lora_rank,
++            .entry_rank = adp.entry_rank,
+             .lora_scale = adp.lora_scale,
+             .hidden = model_cfg.hidden,
+             .hc_mult = model_cfg.hc_mult,
+@@ -319,7 +319,7 @@ pub const Runtime = struct {
+         try weights_buf.upload(0, host_weights);
+         try stream.synchronize();
+         log.info(
+-            "rank {d}/{d} loaded {s}: depth={d} mode={s} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} t2_omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
++            "rank {d}/{d} loaded {s}: depth={d} mode={s} core=[{d},{d}) coda=[{d},{d}) rank={d} wo_a={}/{} scale={d:.2} omega={d:.3} t2_omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
+             .{
+                 rank,
+                 world,
+@@ -330,6 +330,9 @@ pub const Runtime = struct {
+                 rt.core_end,
+                 rt.core_end,
+                 rt.coda_end,
++                rt.lora_rank,
++                adp.core_has_wo_a,
++                adp.coda_has_wo_a,
+                 rt.lora_scale,
+                 env_cfg.cd_omega,
+                 env_cfg.cd_t2_omega,
+-- 
+2.43.0
+

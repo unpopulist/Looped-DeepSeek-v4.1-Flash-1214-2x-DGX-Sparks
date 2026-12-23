@@ -1,0 +1,1443 @@
+From 8bc712518d3eb961921402d3a535fcc6e29d00d5 Mon Sep 17 00:00:00 2001
+From: unpopulist <321953342+unpopulist@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 21:03:41 -0600
+Subject: [PATCH 903/903] dsv41: tiered effort loop depth, mixed-depth
+ batching, per-depth calib, and per-tier expert_topp
+
+---
+ zig/src/core/engine_request.zig               |   6 +-
+ zig/src/core/lane_stream.zig                  |   4 +-
+ zig/src/core/lanes/stream.zig                 |  37 ++++--
+ zig/src/families/deepseek_v41/batch.zig       |   4 +-
+ .../families/deepseek_v41/batch_target.zig    | 123 +++++++++++-------
+ zig/src/families/deepseek_v41/block.zig       |  12 +-
+ .../families/deepseek_v41/block_prefill.zig   |   5 +-
+ zig/src/families/deepseek_v41/cuda_model.zig  |  26 +++-
+ zig/src/families/deepseek_v41/draft/depth.zig | 110 +++++++++++++++-
+ zig/src/families/deepseek_v41/draft/iface.zig |  12 +-
+ .../deepseek_v41/draft/lane_steps.zig         |   2 +-
+ zig/src/families/deepseek_v41/draft/lanes.zig |  79 +++++++----
+ .../families/deepseek_v41/draft/policy.zig    |   7 +
+ .../deepseek_v41/env_validate_test.zig        |   2 +-
+ zig/src/families/deepseek_v41/forward.zig     |  31 ++++-
+ .../families/deepseek_v41/forward_follow.zig  |  29 ++++-
+ .../families/deepseek_v41/forward_glue.zig    |   3 +-
+ .../families/deepseek_v41/forward_graph.zig   |   6 +-
+ zig/src/families/deepseek_v41/graphs.zig      |   3 +-
+ .../families/deepseek_v41/loop_runtime.zig    |  47 +++++--
+ .../families/deepseek_v41/serve_engine.zig    |  72 +++++++---
+ zig/src/families/deepseek_v41/target.zig      |   9 +-
+ zig/src/platform/environment_dsv41_rules.zig  |   4 +
+ zig/src/server/chat.zig                       | 116 ++++++++++++++---
+ 24 files changed, 586 insertions(+), 163 deletions(-)
+
+diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
+index be26019c..2984520f 100644
+--- a/zig/src/core/engine_request.zig
++++ b/zig/src/core/engine_request.zig
+@@ -65,8 +65,10 @@ pub const Request = struct {
+     loop_guard: bool = false,
+     /// With ``loop_guard``: the reply ends where the guard fires, with no forced close and no answer after it.
+     loop_stop: bool = false,
+-    /// Per-request recurrent-depth loop policy (TF_DS_LOOP_MODE): 0=always, 1=off (T=1), 2=think_only.
+-    loop_policy: u8 = 0,
++    /// Per-request recurrent-depth pass targets (0=configured max T, 1=stock T=1, 2=T=2, 3=T=3) and thinking state.
++    loop_think_depth: u8 = 0,
++    loop_answer_depth: u8 = 0,
++    thinking_enabled: bool = true,
+     /// The prompt row (the assistant header's last) where routed lessons decide whether they act (null: none acts).
+     decide: ?u32 = null,
+     /// The model as shipped: no learned neuron acts on its rows, no prompt state is kept or reused (a lesson's writer).
+diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
+index b2df7c5a..9200160c 100644
+--- a/zig/src/core/lane_stream.zig
++++ b/zig/src/core/lane_stream.zig
+@@ -121,7 +121,9 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+         .prompt_logprobs = r.prompt_logprobs,
+         .loop_guard = r.loop_guard,
+         .loop_stop = r.loop_stop,
+-        .loop_policy = r.loop_policy,
++        .loop_think_depth = r.loop_think_depth,
++        .loop_answer_depth = r.loop_answer_depth,
++        .thinking_enabled = r.thinking_enabled,
+         .chunks = if (memory_active) &.{} else if (handoff) &job.cut else r.chunks,
+         .message_starts = if (memory_active) &.{} else r.message_starts,
+         .history_len = if (memory_active) 0 else r.history_len,
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 46f639dd..0df2445d 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -140,7 +140,9 @@ pub const Spec = struct {
+     answer_max: u32 = 0, // reply tokens after `think_end` at most, within `max_new` (0: `max_new` alone)
+     loop_guard: bool = false,
+     loop_stop: bool = false, // with loop_guard: finish where it fires instead of forcing the close
+-    loop_policy: u8 = 0, // per-request recurrent-depth policy: 0=always, 1=off (T=1), 2=think_only
++    loop_think_depth: u8 = 0, // per-request recurrent-depth pass target inside <think>: 0=configured max T, 1..3=explicit T
++    loop_answer_depth: u8 = 0, // per-request recurrent-depth pass target after </think> (or when thinking is off)
++    thinking_enabled: bool = true, // whether prompt rendered with thinking enabled (selects MoE top-p tier 0 when false)
+     chunks: []const u32 = &.{}, // where prefill chunks start after 0 (Python's PrefillPlan); empty: the backend's step
+     message_starts: []const u32 = &.{}, // where each templated message begins (api.Request.message_starts); not a cut
+     history_len: u32 = 0, // prompt prefix lengths a backend may keep for a later turn: the rendered history,
+@@ -184,7 +186,9 @@ pub const Stream = struct {
+     think_seen: bool = false, // the think block's length is in srpt's estimate of how long reasoning runs
+     loop_guard: bool,
+     loop_stop: bool = false,
+-    loop_policy: u8 = 0,
++    loop_think_depth: u8 = 0,
++    loop_answer_depth: u8 = 0,
++    thinking_enabled: bool = true,
+     loop_period: ?u32 = null,
+     long_loop: long_loop.Index = .{}, // the reasoning's runs, for passages repeated verbatim (long_loop.zig)
+     chunks: []const u32,
+@@ -288,11 +292,13 @@ pub const Stream = struct {
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+-            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0) or (spec.loop_policy == 2 and spec.think_end >= 0)),
++            .think_open = spec.think_open orelse (spec.think_budget > 0 or (spec.loop_guard and spec.think_end >= 0) or (spec.loop_think_depth != spec.loop_answer_depth and spec.think_end >= 0)),
+             .answer_max = spec.answer_max,
+             .loop_guard = spec.loop_guard,
+             .loop_stop = spec.loop_stop,
+-            .loop_policy = spec.loop_policy,
++            .loop_think_depth = spec.loop_think_depth,
++            .loop_answer_depth = spec.loop_answer_depth,
++            .thinking_enabled = spec.thinking_enabled,
+             .chunks = spec.chunks,
+             .message_starts = spec.message_starts,
+             .history_len = spec.history_len,
+@@ -555,14 +561,25 @@ pub const Stream = struct {
+         return s.force.orderedRemove(0);
+     }
+ 
+-    /// Whether this stream wants recurrent-depth looping (0=always, 1=off, 2=think_only).
+-    pub fn wantsLoop(s: *const Stream) bool {
+-        return switch (s.loop_policy) {
+-            1 => false,
+-            2 => s.think_open,
+-            else => true,
++    /// Desired recurrent-depth pass count right now (0=configured max T, 1=stock T=1, 2=T=2, 3=T=3).
++    pub fn wantedLoopDepth(s: *const Stream) u8 {
++        return if (s.think_open) s.loop_think_depth else s.loop_answer_depth;
++    }
++
++    /// Desired MoE expert top-p tier right now: 0=thinking off, 1=T=1 thinking, 2=T=2, 3=T=3/max.
++    pub fn wantedToppTier(s: *const Stream) u8 {
++        if (!s.thinking_enabled) return 0;
++        return switch (s.wantedLoopDepth()) {
++            1 => 1,
++            2 => 2,
++            else => 3,
+         };
+     }
++
++    /// Whether this stream currently requests recurrent-depth looping (T > 1 when adapter is loaded).
++    pub fn wantsLoop(s: *const Stream) bool {
++        return s.wantedLoopDepth() != 1;
++    }
+ };
+ 
+ test {
+diff --git a/zig/src/families/deepseek_v41/batch.zig b/zig/src/families/deepseek_v41/batch.zig
+index a6c59fde..232c96b4 100644
+--- a/zig/src/families/deepseek_v41/batch.zig
++++ b/zig/src/families/deepseek_v41/batch.zig
+@@ -233,7 +233,7 @@ pub const Batch = struct {
+         try k.dev.syncTables();
+         pt.mark(.tables);
+         const s = b.settings;
+-        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow), .loop_depth = f.opts.loop_depth };
++        const key: graphs.Key = .{ .rows = R, .ctx = graphs.bucketOf(rowtab.lastPos(mix), s.bucket, s.grow), .loop_depth = f.opts.loop_depth, .topp_slot = f.active_topp_slot };
+         const prog = try b.program(key, s);
+         const cs = prog.calls;
+         pt.mark(.program);
+@@ -298,7 +298,7 @@ pub const Batch = struct {
+                 if (sp[0] == sp[1]) continue;
+                 b.span = sp;
+                 const part: u8 = if (at == null) 0 else @intCast(pi + 1);
+-                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = part, .loop_depth = if (part == 1) 1 else key.loop_depth };
++                const pk: graphs.Key = .{ .rows = key.rows, .ctx = key.ctx, .part = part, .loop_depth = if (part == 1) 1 else key.loop_depth, .topp_slot = key.topp_slot };
+                 const t0 = ph.nowNs();
+                 const out = try g.cache.run(pk, r.stream, fp, .{ .ctx = b, .run = body });
+                 pt.mark(if (pi == 0) .launch_head else .launch_tail);
+diff --git a/zig/src/families/deepseek_v41/batch_target.zig b/zig/src/families/deepseek_v41/batch_target.zig
+index a2fac0cc..f40447fc 100644
+--- a/zig/src/families/deepseek_v41/batch_target.zig
++++ b/zig/src/families/deepseek_v41/batch_target.zig
+@@ -8,12 +8,15 @@ const gg = @import("grammar_gpu.zig");
+ const Batch = batch.Batch;
+ const lp = @import("logprob_gpu.zig");
+ 
+-/// Target.window: the segments as one round (several forwards past the cap); each row's greedy or keyed choice.
++/// Target.window: the segments as one round (grouped by resolved loop_depth & topp_slot so mixed-effort slots
++/// never coerce a T=1 slot onto T=2/3 with unpopulated p1/p2 SWA rings); each row's greedy or keyed choice.
+ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32, sampler: ?*samp.GpuSampler, grammar: ?*gg.Masks) !void {
+     if (segments.len == 0 or segments.len > 16) return error.Slots;
+     var mix: [16]rowtab.Seg = undefined;
++    var seg_depths: [16]u8 = undefined;
++    var seg_topps: [16]u8 = undefined;
+     var masked: [gg.max_rows]gg.Row = undefined;
+-    for (segments, mix[0..segments.len]) |sg, *m| {
++    for (segments, mix[0..segments.len], 0..) |sg, *m, idx| {
+         if (sg.parents != null) return error.TreeWindow;
+         // structured output: each segment's bits checked before the first forward goes out
+         if ((try gg.segmentRows(&masked, &.{sg})).len > 0 and grammar == null) return error.StructuresUnsupported;
+@@ -23,58 +26,84 @@ pub fn targetWindow(b: *Batch, segments: []const iface.Segment, choices: [][]u32
+         // a pending window must end where the segment starts (a chain never kept keeps every row)
+         if (b.pend[sg.slot]) |p| if (sg.start != p.start + p.n) return error.NotAChain;
+         m.* = .{ .slot = sg.slot, .start = sg.start, .rows = @intCast(sg.tokens.len) };
++        seg_depths[idx] = if (sg.loop_depth) |wd| b.f.resolveLoopDepth(wd) else b.f.opts.loop_depth;
++        seg_topps[idx] = if (sg.topp_tier) |wt| b.f.canonicalToppSlot(wt) else b.f.active_topp_slot;
+     }
++
++    var done_seg: [16]bool = @splat(false);
++    var grp_mix: [16]rowtab.Seg = undefined;
++    var grp_segs: [16]iface.Segment = undefined;
++    var grp_choices: [16][]u32 = undefined;
+     var ranges: [16][2]usize = undefined;
+-    const nf = try rowtab.pack(mix[0..segments.len], b.cap, &ranges);
+     var ids: [64]u32 = undefined;
+     var picks: [64]u32 = undefined;
+-    for (ranges[0..nf], 0..) |rg, j| {
+-        var n: usize = 0;
+-        for (segments[rg[0]..rg[1]]) |sg| {
+-            @memcpy(ids[n..][0..sg.tokens.len], sg.tokens);
+-            n += sg.tokens.len;
++    var forwards_done: usize = 0;
++
++    for (0..segments.len) |lead| {
++        if (done_seg[lead]) continue;
++        const grp_d = seg_depths[lead];
++        const grp_ts = seg_topps[lead];
++        var g_len: usize = 0;
++        for (lead..segments.len) |k| {
++            if (!done_seg[k] and seg_depths[k] == grp_d and seg_topps[k] == grp_ts) {
++                done_seg[k] = true;
++                grp_mix[g_len] = mix[k];
++                grp_segs[g_len] = segments[k];
++                grp_choices[g_len] = choices[k];
++                g_len += 1;
++            }
+         }
+-        if (grammar) |g| try g.stage(try gg.segmentRows(&masked, segments[rg[0]..rg[1]]));
+-        try b.window(mix[rg[0]..rg[1]], ids[0..n], j > 0);
+-        var scored = false;
+-        for (segments[rg[0]..rg[1]]) |sg| scored = scored or sg.logprobs != null;
+-        if (scored) try lp.capture(b.f, 0, n);
+-        var greedy_rows = false;
+-        for (segments[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
+-        if (greedy_rows) try b.f.greedy(picks[0..n]);
+-        // TF_DSV41_SAMP_BATCH: batch keyed segments (either candidates/nucleus or GPU full-vocab Gumbel-Max)
+-        var many: [16]samp.Seg = undefined;
+-        var nm: usize = 0;
+-        var gmany: [16]samp.Seg = undefined;
+-        var ngm: usize = 0;
+-        var batched: [16]bool = @splat(false);
+-        var gbatched: [16]bool = @splat(false);
+-        if (sampler) |x| if (x.batch) {
+-            var a: usize = 0;
+-            for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+-                if (samp.sampled(sg.sampling) and x.batchable(sg.sampling.?)) {
+-                    many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
+-                    batched[i] = true;
+-                    nm += 1;
+-                } else if (samp.sampled(sg.sampling) and x.batchableGumbel(sg.sampling.?)) {
+-                    gmany[ngm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
+-                    gbatched[i] = true;
+-                    ngm += 1;
++        try @import("forward_follow.zig").setLoopProfile(b.f, grp_d, grp_ts);
++        const nf = try rowtab.pack(grp_mix[0..g_len], b.cap, &ranges);
++        for (ranges[0..nf]) |rg| {
++            var n: usize = 0;
++            for (grp_segs[rg[0]..rg[1]]) |sg| {
++                @memcpy(ids[n..][0..sg.tokens.len], sg.tokens);
++                n += sg.tokens.len;
++            }
++            if (grammar) |g| try g.stage(try gg.segmentRows(&masked, grp_segs[rg[0]..rg[1]]));
++            try b.window(grp_mix[rg[0]..rg[1]], ids[0..n], forwards_done > 0);
++            forwards_done += 1;
++            var scored = false;
++            for (grp_segs[rg[0]..rg[1]]) |sg| scored = scored or sg.logprobs != null;
++            if (scored) try lp.capture(b.f, 0, n);
++            var greedy_rows = false;
++            for (grp_segs[rg[0]..rg[1]]) |sg| greedy_rows = greedy_rows or !samp.sampled(sg.sampling);
++            if (greedy_rows) try b.f.greedy(picks[0..n]);
++            // TF_DSV41_SAMP_BATCH: batch keyed segments (either candidates/nucleus or GPU full-vocab Gumbel-Max)
++            var many: [16]samp.Seg = undefined;
++            var nm: usize = 0;
++            var gmany: [16]samp.Seg = undefined;
++            var ngm: usize = 0;
++            var batched: [16]bool = @splat(false);
++            var gbatched: [16]bool = @splat(false);
++            if (sampler) |x| if (x.batch) {
++                var a: usize = 0;
++                for (grp_segs[rg[0]..rg[1]], grp_choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
++                    if (samp.sampled(sg.sampling) and x.batchable(sg.sampling.?)) {
++                        many[nm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
++                        batched[i] = true;
++                        nm += 1;
++                    } else if (samp.sampled(sg.sampling) and x.batchableGumbel(sg.sampling.?)) {
++                        gmany[ngm] = .{ .row0 = @intCast(a), .n = @intCast(sg.tokens.len), .s = sg.sampling.?, .positions = sg.draws, .out = ch[0..sg.tokens.len], .emc = sg.emc };
++                        gbatched[i] = true;
++                        ngm += 1;
++                    }
++                    a += sg.tokens.len;
+                 }
+-                a += sg.tokens.len;
++                if (nm >= 2) try x.chooseSegments(many[0..nm]) else batched = @splat(false);
++                if (ngm >= 2) try x.chooseSegments(gmany[0..ngm]) else gbatched = @splat(false);
++            };
++            var a: usize = 0;
++            for (grp_segs[rg[0]..rg[1]], grp_choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
++                const rows = ch[0..sg.tokens.len];
++                if (batched[i] or gbatched[i]) {} else if (samp.sampled(sg.sampling))
++                    try sampler.?.chooseEmc(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows, sg.emc)
++                else
++                    @memcpy(rows, picks[a..][0..rows.len]);
++                if (sg.logprobs) |k| try lp.rows(b.f, a, rows, k, sg.logrows);
++                a += rows.len;
+             }
+-            if (nm >= 2) try x.chooseSegments(many[0..nm]) else batched = @splat(false);
+-            if (ngm >= 2) try x.chooseSegments(gmany[0..ngm]) else gbatched = @splat(false);
+-        };
+-        var a: usize = 0;
+-        for (segments[rg[0]..rg[1]], choices[rg[0]..rg[1]], 0..) |sg, ch, i| {
+-            const rows = ch[0..sg.tokens.len];
+-            if (batched[i] or gbatched[i]) {} else if (samp.sampled(sg.sampling))
+-                try sampler.?.chooseEmc(@intCast(a), @intCast(rows.len), sg.sampling.?, sg.draws, rows, sg.emc)
+-            else
+-                @memcpy(rows, picks[a..][0..rows.len]);
+-            if (sg.logprobs) |k| try lp.rows(b.f, a, rows, k, sg.logrows);
+-            a += rows.len;
+         }
+     }
+ }
+diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
+index 38147e7a..2ac619a6 100644
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -148,8 +148,15 @@ pub const Options = struct {
+     loop_core_end: u32 = 36,
+     loop_coda_end: u32 = 38,
+     loop_cd_omega: f32 = 0.0,
++    loop_cd_t2_omega: f32 = 0.0,
+     loop_cd_ref_first: bool = false,
+ 
++    pub fn effectiveLoopCdOmega(o: Options) f32 {
++        if (o.loop_depth <= 1) return 0.0;
++        if (o.loop_depth == 2) return o.loop_cd_t2_omega;
++        return o.loop_cd_omega;
++    }
++
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+         return o.mhc_defer_hold and (o.mhc_defer_hold_rows == 0 or rows <= o.mhc_defer_hold_rows);
+@@ -801,7 +808,8 @@ pub const Emitter = struct {
+         const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ e.n, 4 });
+         const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ e.n, 4 });
+         try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
+-        const cd_pass: ?u8 = if (e.o.loop_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
++        const eff_cd_omega = e.o.effectiveLoopCdOmega();
++        const cd_pass: ?u8 = if (eff_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
+         const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ e.n, 4 * D }) else null;
+         // 3. Recurrent core passes 0 .. loop_depth - 1
+         for (0..e.o.loop_depth) |p| {
+@@ -830,7 +838,7 @@ pub const Emitter = struct {
+         }
+         e.loop_pass = 0;
+         if (cd_ref) |cr| {
+-            try e.glue("loop_cd", &.{ try e.streams(), cr });
++            try e.glue("loop_cd", &.{ try e.streams(), cr, .{ .f = eff_cd_omega } });
+         }
+         // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
+         for (layers[cend..], 0..) |L, k| {
+diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
+index 488fb91c..bacce528 100644
+--- a/zig/src/families/deepseek_v41/block_prefill.zig
++++ b/zig/src/families/deepseek_v41/block_prefill.zig
+@@ -402,7 +402,8 @@ pub const Seg = struct {
+             const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, 4 });
+             const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, 4 });
+             try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
+-            const cd_pass: ?u8 = if (e.o.loop_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
++            const eff_cd_omega = e.o.effectiveLoopCdOmega();
++            const cd_pass: ?u8 = if (eff_cd_omega != 0.0) (if (e.o.loop_cd_ref_first) 0 else e.o.loop_depth - 2) else null;
+             const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ n, 4 * D }) else null;
+             // 3. Recurrent core passes 0 .. loop_depth - 1
+             for (0..e.o.loop_depth) |p| {
+@@ -432,7 +433,7 @@ pub const Seg = struct {
+             }
+             e.loop_pass = 0;
+             if (cd_ref) |cr| {
+-                try e.glue("loop_cd", &.{ try e.streams(), cr });
++                try e.glue("loop_cd", &.{ try e.streams(), cr, .{ .f = eff_cd_omega } });
+             }
+             // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
+             for (layers[cend..], 0..) |L, k| {
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index b84377c8..a7234a52 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -333,7 +333,24 @@ pub const Model = struct {
+         m.runner = .{ .gpa = gpa, .d = &m.driver, .stream = m.stream, .kernels = &m.kernels, .triton = &m.aot, .weights = &m.weights };
+         // TF_DSV41_PROFILE=<file>: the served engine's eager windows and prefill segments timed, JSON written at close
+         m.runner.prof = if (try @import("profile.zig").Profile.fromEnv(gpa, &m.driver)) |p| p.timer() else null;
+-        const topp = try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
++        const sys_env = @import("sys").environment;
++        const topp = try sys_env.read(?f64, "TF_DSV41_EXPERT_TOPP", null);
++        const normTopp = struct {
++            fn of(override: ?f64, fallback: ?f64) ?f64 {
++                const v = override orelse return fallback;
++                if (v <= 0.0 or v >= 1.0) return null;
++                return v;
++            }
++        }.of;
++        const tier_topp = [4]?f64{
++            normTopp(try sys_env.read(?f64, "TF_DSV41_EXPERT_TOPP_OFF", null), topp),
++            normTopp(try sys_env.read(?f64, "TF_DSV41_EXPERT_TOPP_T1", null), topp),
++            normTopp(try sys_env.read(?f64, "TF_DSV41_EXPERT_TOPP_T2", null), topp),
++            normTopp(try sys_env.read(?f64, "TF_DSV41_EXPERT_TOPP_T3", null), topp),
++        };
++        const plan_topp: ?f64 = topp orelse for (tier_topp) |tv| {
++            if (tv != null) break tv;
++        } else null;
+         // Optional DSpark block width override (TF_DSV41_DSPARK_WIDTH: 1..cfg.dspark_block, 0 = checkpoint default)
+         if (try @import("sys").environment.read(?u32, "TF_DSV41_DSPARK_WIDTH", null)) |dw| {
+             if (dw >= 1 and dw <= m.cfg.dspark_block) {
+@@ -343,7 +360,8 @@ pub const Model = struct {
+         }
+         // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
+         const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
+-        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
++        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = plan_topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard }, &m.runner, comm);
++        m.f.tier_expert_topp = tier_topp;
+         try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
+         cuda_stage.configureForward(&m.f, backbone, o);
+         // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
+@@ -362,8 +380,11 @@ pub const Model = struct {
+             m.f.opts.loop_core_end = rt.core_end;
+             m.f.opts.loop_coda_end = rt.coda_end;
+             m.f.opts.loop_cd_omega = loop_env.cd_omega;
++            m.f.opts.loop_cd_t2_omega = loop_env.cd_t2_omega;
+             m.f.opts.loop_cd_ref_first = loop_env.cd_ref_first;
+         }
++        const boot_tier: u8 = if (m.f.base_loop_depth >= 3) 3 else m.f.base_loop_depth;
++        m.f.active_topp_slot = m.f.canonicalToppSlot(boot_tier);
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
+@@ -395,6 +416,7 @@ pub const Model = struct {
+         if (o.own_prefill) try m.f.planPrefill(&bp, @intCast(m.f.opts.prefill_rows));
+         const rows_cap = try batch.capFromEnv();
+         if (m.slots > 1) try batch.Batch.plan(&m.f, &bp, m.slots, rows_cap);
++        m.f.opts.expert_topp = m.f.tier_expert_topp[m.f.active_topp_slot];
+         // TF_DSV41_SLOT_DRAFTS=1: DSpark over every live slot (off: drafts are refused with several slots)
+         const slot_drafts = o.drafts and m.slots > 1 and (try dspark_rows.enabled());
+         const group = if (slot_drafts) try dspark_rows.groupFromEnv(m.cfg.dspark_block) else 1;
+diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
+index 31b518f4..92bb4ba3 100644
+--- a/zig/src/families/deepseek_v41/draft/depth.zig
++++ b/zig/src/families/deepseek_v41/draft/depth.zig
+@@ -92,6 +92,7 @@ const First = struct { pos: usize = 0, token: u32, p: f64, m: f64 = -1.0 };
+ 
+ pub const Slot = struct {
+     rounds: Ring = .{},
++    last_loop_depth: u8 = 0,
+     used: [slot_rows]f64 = undefined, // this window's confidences
+     used_margin: [slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
+     used_len: usize = 0,
+@@ -136,6 +137,10 @@ pub const Depth = struct {
+     gpa: Allocator,
+     set: Settings,
+     costs: Costs,
++    depth_costs: [3]?Costs = @splat(null),
++    depth_costs_owned: bool = false,
++    configured_max_depth: u8 = 1,
++    active_loop_depth: u8 = 1,
+     cal: calib.Calibration,
+     sampled_cal: ?calib.Calibration = null, // active when set.sampled_cal is true (T>0 streams)
+     stats: calib.Stats,
+@@ -174,13 +179,75 @@ pub const Depth = struct {
+     }
+ 
+     pub fn deinit(d: *Depth) void {
+-        d.costs.deinit(d.gpa);
++        if (d.depth_costs_owned) {
++            for (&d.depth_costs) |*entry| {
++                if (entry.*) |*dc| {
++                    dc.deinit(d.gpa);
++                    entry.* = null;
++                }
++            }
++        } else {
++            d.costs.deinit(d.gpa);
++        }
+         d.cal.deinit(d.gpa);
+         if (d.sampled_cal) |*sc| sc.deinit(d.gpa);
+         d.slots.deinit(d.gpa);
+         d.acc.deinit(d.gpa);
+     }
+ 
++    /// Installs per-depth verify cost tables for T=1..max_depth, keeping `&d.costs` valid in-place for Lookup.Planner.
++    pub fn installDepthCosts(d: *Depth, tables: [3]?Costs, max_depth: u8, initial_depth: u8) !void {
++        var cloned: [3]?Costs = @splat(null);
++        errdefer for (&cloned) |*entry| if (entry.*) |*dc| dc.deinit(d.gpa);
++        for (tables, 0..) |maybe_c, i| {
++            if (maybe_c) |c| cloned[i] = try c.clone(d.gpa);
++        }
++        const eff_init = @max(@as(u8, 1), @min(initial_depth, @max(@as(u8, 1), max_depth)));
++        if (cloned[eff_init - 1] == null) return error.BadCosts;
++        if (d.depth_costs_owned) {
++            for (&d.depth_costs) |*entry| if (entry.*) |*dc| dc.deinit(d.gpa);
++        } else {
++            d.costs.deinit(d.gpa);
++        }
++        d.depth_costs = cloned;
++        d.depth_costs_owned = true;
++        d.configured_max_depth = @max(@as(u8, 1), @min(max_depth, 3));
++        d.active_loop_depth = eff_init;
++        d.costs = d.depth_costs[eff_init - 1].?;
++    }
++
++    /// Resolves a stream's requested loop depth (0 = configured_max_depth, 1..3 = explicit T).
++    pub fn resolveDepth(d: *const Depth, want: u8) u8 {
++        if (d.configured_max_depth <= 1) return 1;
++        if (want == 0) return d.configured_max_depth;
++        return @max(@as(u8, 1), @min(want, d.configured_max_depth));
++    }
++
++    /// Resets a slot's running rate ring when its effective recurrent depth changes (e.g. post-</think> gearshift).
++    pub fn noteSlotDepth(d: *Depth, slot: u32, want: u8) !u8 {
++        const eff = d.resolveDepth(want);
++        const st = try d.state(slot);
++        if (st.last_loop_depth != 0 and st.last_loop_depth != eff) {
++            st.rounds = .{};
++        }
++        st.last_loop_depth = eff;
++        return eff;
++    }
++
++    /// Switches `d.costs` in place to `eff_depth`'s table (no-op if single-depth or already active).
++    pub fn selectLoopDepth(d: *Depth, eff_depth: u8) void {
++        if (!d.depth_costs_owned) return;
++        const clamped = @max(@as(u8, 1), @min(eff_depth, d.configured_max_depth));
++        if (d.depth_costs[clamped - 1]) |dc| {
++            if (d.active_loop_depth != clamped) {
++                d.close();
++                d.agg = @splat(.{});
++            }
++            d.costs = dc;
++            d.active_loop_depth = clamped;
++        }
++    }
++
+     /// Active calibration table for this regime (sampled_cal when split mode is on and T>0, else cal).
+     pub fn calFor(d: *Depth, is_sampled: bool) *calib.Calibration {
+         if (is_sampled) if (d.sampled_cal) |*sc| return sc;
+@@ -886,3 +953,44 @@ test "generalized bonus counterfactual teaches omitted pos k>=1 only on full-pre
+     try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
+     try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
+ }
++
++test "installDepthCosts swaps T=1..3 verify tables in place and resets slot rate ring on depth gearshift" {
++    const gpa = std.testing.allocator;
++    var v1: [16]f64 = undefined;
++    var v2: [16]f64 = undefined;
++    var v3: [16]f64 = undefined;
++    for (0..16) |r| {
++        const rf: f64 = @floatFromInt(r);
++        v1[r] = 14.0 + 2.0 * rf;
++        v2[r] = 18.5 + 2.8 * rf;
++        v3[r] = 23.3 + 3.5 * rf;
++    }
++    var d = try Depth.init(gpa, .{ .verify = &v3, .draft = 3.4 }, 5, .{});
++    defer d.deinit();
++    const costs_ptr: *const Costs = &d.costs;
++    try d.installDepthCosts(.{
++        .{ .verify = &v1, .draft = 3.4 },
++        .{ .verify = &v2, .draft = 3.4 },
++        .{ .verify = &v3, .draft = 3.4 },
++    }, 3, 3);
++    try std.testing.expectEqual(@as(u8, 3), d.resolveDepth(0));
++    try std.testing.expectEqual(@as(u8, 2), d.resolveDepth(2));
++    try std.testing.expectEqual(@as(u8, 1), d.resolveDepth(1));
++    try std.testing.expectApproxEqAbs(@as(f64, 23.3), costs_ptr.windowMs(1), 1e-6);
++
++    _ = try d.noteSlotDepth(0, 0); // T=3
++    _ = try d.choose(0, &.{ 0.9, 0.9, 0.9, 0.9, 0.9 }, 5, true, 1);
++    try d.record(0, 4, 4, null);
++    try std.testing.expectEqual(@as(usize, 1), (try d.state(0)).rounds.len);
++
++    // Gearshift from T=3 -> T=2 resets stale T=3 rate ring and swaps in-place Costs pointer to v2
++    const eff2 = try d.noteSlotDepth(0, 2);
++    d.selectLoopDepth(eff2);
++    try std.testing.expectEqual(@as(u8, 2), eff2);
++    try std.testing.expectEqual(@as(usize, 0), (try d.state(0)).rounds.len);
++    try std.testing.expectApproxEqAbs(@as(f64, 18.5), costs_ptr.windowMs(1), 1e-6);
++
++    const eff1 = try d.noteSlotDepth(0, 1);
++    d.selectLoopDepth(eff1);
++    try std.testing.expectApproxEqAbs(@as(f64, 14.0), costs_ptr.windowMs(1), 1e-6);
++}
+diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
+index d014bce4..dac3ff12 100644
+--- a/zig/src/families/deepseek_v41/draft/iface.zig
++++ b/zig/src/families/deepseek_v41/draft/iface.zig
+@@ -28,6 +28,8 @@ pub const Segment = struct {
+     logprobs: ?u8 = null,
+     logrows: []lanes.logprob.Row = &.{},
+     emc: ?[]const EmcProposal = null,
++    loop_depth: ?u8 = null,
++    topp_tier: ?u8 = null,
+ };
+ 
+ /// A slot's last rows' taps (bf16 [rows, 3 x hidden] at `address`); `map`: tree window row -> taps row (branches.zig).
+@@ -83,8 +85,8 @@ pub const Target = struct {
+         missed: ?*const fn (ptr: *anyopaque, slot: u32) ?sessions.store.Miss = null,
+         /// Committed rows' taps for positions [start, start + rows), in order; null: not kept. null fn: none kept.
+         history: ?*const fn (ptr: *anyopaque, slot: u32, start: u64, rows: u32) ?Taps = null,
+-        /// Per-round recurrent-depth loop toggle (true = configured T, false = stock T=1); null: no loop support.
+-        set_loop: ?*const fn (ptr: *anyopaque, active: bool) anyerror!void = null,
++        /// Per-round recurrent-depth pass target (0=configured max, 1..3=explicit T) and MoE top-p tier (0..3).
++        set_loop_profile: ?*const fn (ptr: *anyopaque, depth: u8, topp_tier: u8) anyerror!void = null,
+     };
+ 
+     /// The target keeps committed rows' taps, so the drafter may take a plain round's rows later (`history`).
+@@ -96,8 +98,12 @@ pub const Target = struct {
+         return if (t.vtable.history) |f| f(t.ptr, slot, start, rows) else null;
+     }
+ 
++    pub fn setLoopProfile(t: Target, depth: u8, topp_tier: u8) !void {
++        if (t.vtable.set_loop_profile) |f| return f(t.ptr, depth, topp_tier);
++    }
++
+     pub fn setLoop(t: Target, active: bool) !void {
+-        if (t.vtable.set_loop) |f| return f(t.ptr, active);
++        return t.setLoopProfile(if (active) 0 else 1, if (active) 3 else 1);
+     }
+ 
+     /// The slot's prompt images for its next `prefill`; error.NoImages when the target has no image path.
+diff --git a/zig/src/families/deepseek_v41/draft/lane_steps.zig b/zig/src/families/deepseek_v41/draft/lane_steps.zig
+index 35bd197a..12d5b25a 100644
+--- a/zig/src/families/deepseek_v41/draft/lane_steps.zig
++++ b/zig/src/families/deepseek_v41/draft/lane_steps.zig
+@@ -14,7 +14,7 @@ pub fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
+     const rows: u64 = @max(1, if (max_rows > 0) max_rows else x.opts.step_rows);
+     try x.settle();
+     const end = spanEnd(s, st.len + rows);
+-    try x.target.setLoop(s.wantsLoop());
++    try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+     if (ids.len > end) {
+         try x.target.piece(st.slot, ids, st.len, end, false);
+         st.len = end;
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index c93355c8..95f9a2e8 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -203,7 +203,7 @@ pub const Lanes = struct {
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+         try x.target.firstMask(slot, try first_mask.take(x, st, s));
+-        try x.target.setLoop(s.wantsLoop());
++        try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+         st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
+         s.cached = @intCast(x.target.resumedRows(slot));
+         if (x.target.lastMiss(slot)) |m| s.cache_why = iface.Target.missWhy(m);
+@@ -242,7 +242,7 @@ pub const Lanes = struct {
+         if (s.images.len > 0) try x.target.setImages(slot, s.images);
+         try x.target.setKey(slot, s.key);
+         try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
+-        try x.target.setLoop(s.wantsLoop());
++        try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
+@@ -253,7 +253,7 @@ pub const Lanes = struct {
+         const x = self(ptr);
+         const st = try x.get(s);
+         try x.settle();
+-        try x.target.setLoop(s.wantsLoop());
++        try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+         return x.target.piece(st.slot, s.prompt(), start, end, save);
+     }
+ 
+@@ -264,21 +264,22 @@ pub const Lanes = struct {
+         if (list.len == 0) return;
+         var ps: [16]iface.Target.Piece = undefined;
+         if (list.len > ps.len) return error.TooManySlots;
+-        const first_want = list[0].stream.wantsLoop();
++        const first_depth = list[0].stream.wantedLoopDepth();
++        const first_topp = list[0].stream.wantedToppTier();
+         var mixed = false;
+-        for (list) |p| if (p.stream.wantsLoop() != first_want) {
++        for (list) |p| if (p.stream.wantedLoopDepth() != first_depth or p.stream.wantedToppTier() != first_topp) {
+             mixed = true;
+             break;
+         };
+         if (mixed) {
+             for (list) |p| {
+                 const st = try x.get(p.stream);
+-                try x.target.setLoop(p.stream.wantsLoop());
++                try x.target.setLoopProfile(p.stream.wantedLoopDepth(), p.stream.wantedToppTier());
+                 try x.target.piece(st.slot, p.stream.prompt(), p.start, p.end, p.save);
+             }
+             return;
+         }
+-        try x.target.setLoop(first_want);
++        try x.target.setLoopProfile(first_depth, first_topp);
+         for (list, ps[0..list.len]) |p, *q| {
+             const st = try x.get(p.stream);
+             q.* = .{ .slot = st.slot, .ids = p.stream.prompt(), .start = p.start, .end = p.end, .save = p.save };
+@@ -293,21 +294,22 @@ pub const Lanes = struct {
+         if (streams.len == 0) return;
+         var fs: [16]iface.Target.Final = undefined;
+         if (streams.len > fs.len) return error.TooManySlots;
+-        const first_want = streams[0].wantsLoop();
++        const first_depth = streams[0].wantedLoopDepth();
++        const first_topp = streams[0].wantedToppTier();
+         var mixed = false;
+-        for (streams) |s| if (s.wantsLoop() != first_want) {
++        for (streams) |s| if (s.wantedLoopDepth() != first_depth or s.wantedToppTier() != first_topp) {
+             mixed = true;
+             break;
+         };
+         if (mixed) {
+             for (streams) |s| {
+                 var one = [_]iface.Target.Final{.{ .slot = (try x.get(s)).slot, .ids = s.prompt() }};
+-                try x.target.setLoop(s.wantsLoop());
++                try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+                 try x.target.runReplays(&one);
+             }
+             return;
+         }
+-        try x.target.setLoop(first_want);
++        try x.target.setLoopProfile(first_depth, first_topp);
+         for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
+         return x.target.runReplays(fs[0..streams.len]);
+     }
+@@ -319,7 +321,7 @@ pub const Lanes = struct {
+         try x.settle();
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+-        try x.target.setLoop(s.wantsLoop());
++        try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+         const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
+         return x.finished(st, ids, pick);
+     }
+@@ -331,7 +333,7 @@ pub const Lanes = struct {
+         try x.settle();
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+-        try x.target.setLoop(s.wantsLoop());
++        try x.target.setLoopProfile(s.wantedLoopDepth(), s.wantedToppTier());
+         if (try x.target.tail(st.slot, ids, s.sampling, ids.len)) |first_| {
+             try x.finished(st, ids, first_);
+             return false;
+@@ -378,8 +380,10 @@ pub const Lanes = struct {
+         if (x.spec) |*sp| sp.clear(); // an undrafted window: no speculation
+         var choice: [1]u32 = undefined;
+         var out = [_][]u32{&choice};
+-        try x.target.setLoop(s.wantsLoop());
+-        try x.target.window(&.{.{ .slot = st.slot, .start = st.len, .tokens = &token, .parents = null, .draws = &.{position}, .sampling = s.sampling }}, &out);
++        const want_d = s.wantedLoopDepth();
++        const want_tp = s.wantedToppTier();
++        try x.target.setLoopProfile(want_d, want_tp);
++        try x.target.window(&.{.{ .slot = st.slot, .start = st.len, .tokens = &token, .parents = null, .draws = &.{position}, .sampling = s.sampling, .loop_depth = want_d, .topp_tier = want_tp }}, &out);
+         st.base = st.len;
+         st.len += 1;
+         try x.ingest(st, st.base, &.{0});
+@@ -420,17 +424,38 @@ pub const Lanes = struct {
+                 }
+                 if (any_emc) seg_emc = emc_arr;
+             }
+-            g.* = .{ .slot = st.slot, .start = st.len, .tokens = tokens, .parents = parents, .draws = w.positions, .sampling = w.stream.sampling, .masks = w.masks, .logprobs = w.stream.logprobs, .logrows = o.rows, .emc = seg_emc };
++            g.* = .{
++                .slot = st.slot,
++                .start = st.len,
++                .tokens = tokens,
++                .parents = parents,
++                .draws = w.positions,
++                .sampling = w.stream.sampling,
++                .masks = w.masks,
++                .logprobs = w.stream.logprobs,
++                .logrows = o.rows,
++                .emc = seg_emc,
++                .loop_depth = w.stream.wantedLoopDepth(),
++                .topp_tier = w.stream.wantedToppTier(),
++            };
+             c.* = o.sampled;
+             @memcpy(o.drafts, tokens[1..]);
+         }
+-        if (x.spec != null) x.armSpec(windows, segs);
+-        var any_loop = false;
+-        for (windows) |w| if (w.stream.wantsLoop()) {
+-            any_loop = true;
+-            break;
+-        };
+-        try x.target.setLoop(any_loop);
++        var mixed_profile = false;
++        if (windows.len > 1) {
++            const d0 = x.policy.depth.resolveDepth(windows[0].stream.wantedLoopDepth());
++            const t0 = windows[0].stream.wantedToppTier();
++            for (windows[1..]) |w| {
++                if (x.policy.depth.resolveDepth(w.stream.wantedLoopDepth()) != d0 or w.stream.wantedToppTier() != t0) {
++                    mixed_profile = true;
++                    break;
++                }
++            }
++        }
++        if (x.spec != null and !mixed_profile) x.armSpec(windows, segs);
++        if (!mixed_profile and windows.len > 0) {
++            try x.target.setLoopProfile(windows[0].stream.wantedLoopDepth(), windows[0].stream.wantedToppTier());
++        }
+         try x.target.window(segs, choices);
+         for (windows) |w| {
+             const st = try x.get(w.stream);
+@@ -472,6 +497,9 @@ pub const Lanes = struct {
+         }
+         if (n_elig == 0) return;
+         if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
++            var round_d: u8 = 1;
++            for (windows) |w| round_d = @max(round_d, x.policy.depth.resolveDepth(w.stream.wantedLoopDepth()));
++            x.policy.depth.selectLoopDepth(round_d);
+             const block_u32: u32 = @intCast(x.opts.shape.block);
+             const max_wg: u32 = @max(1, 16 / block_u32);
+             const common_w = x.policy.depth.chooseDraftWidth(slot_ids[0..n_elig], sm_flags[0..n_elig], @intCast(x.opts.depth.narrow_width), block_u32, max_wg);
+@@ -621,6 +649,11 @@ pub const Lanes = struct {
+         const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
+         if (!took) {
+             if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
++                var round_d: u8 = 1;
++                for (requests) |r| if (r.depth > 0) {
++                    round_d = @max(round_d, x.policy.depth.resolveDepth(r.stream.wantedLoopDepth()));
++                };
++                x.policy.depth.selectLoopDepth(round_d);
+                 var slot_ids: [16]u32 = undefined;
+                 var sm_flags: [16]bool = undefined;
+                 const nn = @min(n, 16);
+diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
+index 5e4f3ab2..baa2418a 100644
+--- a/zig/src/families/deepseek_v41/draft/policy.zig
++++ b/zig/src/families/deepseek_v41/draft/policy.zig
+@@ -83,13 +83,17 @@ pub const Policy = struct {
+         var at: std.ArrayList(usize) = .empty; // the window of each ask
+         var others: u64 = 0;
+         var other_windows: usize = 0;
++        var round_depth: u8 = 1;
+         for (windows, 0..) |w, i| {
++            const eff_d = p.depth.resolveDepth(w.stream.wantedLoopDepth());
++            round_depth = @max(round_depth, eff_d);
+             const st = x.state(w.stream);
+             if (!w.drafted or st == null or st.?.n == 0) {
+                 others += w.rows;
+                 other_windows += 1;
+                 continue;
+             }
++            _ = try p.depth.noteSlotDepth(st.?.slot, w.stream.wantedLoopDepth());
+             const main = @min(st.?.n, w.rows - 1);
+             const conf = try arena.dupe(f64, st.?.conf[0..main]);
+             const margin = try arena.dupe(f64, st.?.margin[0..main]);
+@@ -97,6 +101,7 @@ pub const Policy = struct {
+             try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .tokens = toks, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+             try at.append(arena, i);
+         }
++        p.depth.selectLoopDepth(round_depth);
+         if ((p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) or p.depth.shouldBypass(windows.len)) {
+             for (at.items) |i| out[i] = .{ .count = 0 };
+             return;
+@@ -176,6 +181,8 @@ pub const Policy = struct {
+         const p = self(ptr);
+         const st = p.owner.state(c.stream) orelse return;
+         defer st.shown_set = false;
++        const slot_depth = try p.depth.noteSlotDepth(st.slot, c.stream.wantedLoopDepth());
++        p.depth.selectLoopDepth(slot_depth);
+         acclog.commit(st.slot, c.rows, c.path.len, c.drafted, c.stream.finished, c.stream.emitted().len, c.stream.max_new);
+         if (!st.shown_set or !c.drafted) {
+             try p.depth.record(st.slot, c.rows, c.path.len, null);
+diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
+index b214ec48..5a74deb1 100644
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_DS_LOOP_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 125, 75, 45, 54 }, counts);
++    try t.expectEqual([4]usize{ 126, 75, 49, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
+ 
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index 73bb55a3..277073b2 100644
+--- a/zig/src/families/deepseek_v41/forward.zig
++++ b/zig/src/families/deepseek_v41/forward.zig
+@@ -139,6 +139,9 @@ pub const Forward = struct {
+     loop: ?*@import("loop_runtime.zig").Runtime = null,
+     /// Configured recurrent-depth pass count when looping is active (1 when no adapter loaded).
+     base_loop_depth: u8 = 1,
++    /// Per-tier MoE top-p [0=thinking-off, 1=T=1, 2=T=2, 3=T=3] and canonical active slot (0 when uniform).
++    tier_expert_topp: [4]?f64 = @splat(null),
++    active_topp_slot: u8 = 0,
+     progress: ?*@import("round_progress.zig").Progress = null,
+     grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
+     calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
+@@ -146,7 +149,33 @@ pub const Forward = struct {
+     pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
+         var o = opts;
+         o.format = cfg.format; // the projection bodies follow the checkpoint's storage (EXL3 or the release's)
+-        return .{ .gpa = gpa, .cfg = cfg, .widths = widths, .opts = o, .runner = runner, .comm = comm, .arena = std.heap.ArenaAllocator.init(gpa) };
++        return .{
++            .gpa = gpa,
++            .cfg = cfg,
++            .widths = widths,
++            .opts = o,
++            .runner = runner,
++            .comm = comm,
++            .arena = std.heap.ArenaAllocator.init(gpa),
++            .tier_expert_topp = @splat(o.expert_topp),
++        };
++    }
++
++    /// Clamps a requested loop depth (0 = configured max, 1..3 = explicit T) against `base_loop_depth`.
++    pub fn resolveLoopDepth(f: *const Forward, want: u8) u8 {
++        if (f.base_loop_depth <= 1) return 1;
++        if (want == 0) return f.base_loop_depth;
++        return @max(@as(u8, 1), @min(want, f.base_loop_depth));
++    }
++
++    /// Deduplicates equal tier top-p settings to the lowest matching slot index (0 when all tiers share `expert_topp`).
++    pub fn canonicalToppSlot(f: *const Forward, tier: u8) u8 {
++        const idx: usize = @min(@as(usize, tier), 3);
++        const want = f.tier_expert_topp[idx];
++        for (0..idx) |j| {
++            if (f.tier_expert_topp[j] == want) return @intCast(j);
++        }
++        return @intCast(idx);
+     }
+ 
+     pub fn upload(f: *Forward, destination: u64, bytes: []const u8) !void {
+diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
+index eb009384..02acaa6e 100644
+--- a/zig/src/families/deepseek_v41/forward_follow.zig
++++ b/zig/src/families/deepseek_v41/forward_follow.zig
+@@ -87,15 +87,24 @@ pub const op_grammar: i64 = 28;
+ /// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered (ops 64-67: calib)
+ pub const op_calib_mark: i64 = 64;
+ pub const op_calib_gather: i64 = 65;
+-/// 90: [op, depth] switch active recurrent-depth loop_depth (1=stock, 2..3=looped) symmetrically across all ranks.
++/// 90: [op, depth, topp_slot] switch active recurrent-depth loop_depth (1..3) and MoE top-p tier symmetrically across all ranks.
+ pub const op_loop_depth: i64 = 90;
+ 
+-/// Set active recurrent-depth pass count in lockstep across all ranks (no-op if unchanged or no loop loaded).
++/// Set active recurrent-depth pass count and MoE top-p tier in lockstep across all ranks.
++pub fn setLoopProfile(f: *Forward, want_depth: u8, want_topp_tier: u8) !void {
++    const target_depth = f.resolveLoopDepth(want_depth);
++    const target_slot = f.canonicalToppSlot(want_topp_tier);
++    if (f.opts.loop_depth == target_depth and f.active_topp_slot == target_slot) return;
++    if (f.leads()) try f.link.?.send(&.{ op_loop_depth, @intCast(target_depth), @intCast(target_slot) });
++    f.opts.loop_depth = target_depth;
++    f.active_topp_slot = target_slot;
++    f.opts.expert_topp = f.tier_expert_topp[target_slot];
++}
++
++/// Backwards-compatible boolean toggle wrapper around `setLoopProfile`.
+ pub fn setLoopDepth(f: *Forward, active: bool) !void {
+-    const target: u8 = if (active and f.base_loop_depth > 1) f.base_loop_depth else 1;
+-    if (f.opts.loop_depth == target) return;
+-    if (f.leads()) try f.link.?.send(&.{ op_loop_depth, @intCast(target) });
+-    f.opts.loop_depth = target;
++    const want: u8 = if (active) 0 else 1;
++    return setLoopProfile(f, want, if (active) 3 else 1);
+ }
+ 
+ /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
+@@ -295,8 +304,14 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+             try f.followCalib(@intCast(msg[1]));
+         },
+         op_loop_depth => {
+-            if (msg.len != 2 or msg[1] < 1 or msg[1] > 3) return error.BadPlan;
++            if ((msg.len != 2 and msg.len != 3) or msg[1] < 1 or msg[1] > 3) return error.BadPlan;
++            const slot: u8 = if (msg.len == 3) blk: {
++                if (msg[2] < 0 or msg[2] > 3) return error.BadPlan;
++                break :blk @intCast(msg[2]);
++            } else f.active_topp_slot;
+             f.opts.loop_depth = @intCast(msg[1]);
++            f.active_topp_slot = slot;
++            f.opts.expert_topp = f.tier_expert_topp[slot];
+         },
+         op_stop => return true,
+         op_sess_save => {
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index a2473a27..13962ff9 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -205,7 +205,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+         }
+         if (std.mem.eql(u8, step, "loop_cd")) {
+             const st = x[0].arg.t;
+-            return lp.applyCd(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]));
++            const omega: f32 = if (x.len >= 3) @floatCast(x[2].arg.f) else lp.cfg.cd_omega;
++            return lp.applyCd(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]), omega);
+         }
+         if (std.mem.eql(u8, step, "loop_lora")) {
+             const xt = x[0].arg.t;
+diff --git a/zig/src/families/deepseek_v41/forward_graph.zig b/zig/src/families/deepseek_v41/forward_graph.zig
+index 49031bc7..ef05a449 100644
+--- a/zig/src/families/deepseek_v41/forward_graph.zig
++++ b/zig/src/families/deepseek_v41/forward_graph.zig
+@@ -54,7 +54,7 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     const n: u32 = @intCast(ids.len);
+     const limit: u64 = @intCast(f.opts.limit);
+     if (n > g.rows_max or f.slot.pos + n > limit) return false;
+-    const key: graphs.Key = .{ .rows = n, .ctx = graphs.bucketOf(f.slot.pos + n - 1, g.settings.bucket, g.settings.grow), .loop_depth = f.opts.loop_depth };
++    const key: graphs.Key = .{ .rows = n, .ctx = graphs.bucketOf(f.slot.pos + n - 1, g.settings.bucket, g.settings.grow), .loop_depth = f.opts.loop_depth, .topp_slot = f.active_topp_slot };
+     const prog = try g.program(f, key);
+     const cs = prog.calls;
+     if (graphs.audit(cs) != null) return false;
+@@ -87,9 +87,9 @@ pub fn graphedWindow(f: *Forward, ids: []const u32) !bool {
+     var outcome: graphs.gc.Outcome = .replayed;
+     if (at) |i| {
+         g.span = .{ 0, i };
+-        const o1 = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 1, .loop_depth = 1 }, r.stream, fp, .{ .ctx = f, .run = graphBody });
++        const o1 = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 1, .loop_depth = 1, .topp_slot = key.topp_slot }, r.stream, fp, .{ .ctx = f, .run = graphBody });
+         g.span = .{ i, cs.len };
+-        outcome = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 2, .loop_depth = key.loop_depth }, r.stream, fp, .{ .ctx = f, .run = graphBody });
++        outcome = try g.cache.run(.{ .rows = key.rows, .ctx = key.ctx, .part = 2, .loop_depth = key.loop_depth, .topp_slot = key.topp_slot }, r.stream, fp, .{ .ctx = f, .run = graphBody });
+         if (o1 == .captured) outcome = .captured;
+     } else {
+         g.span = .{ 0, cs.len };
+diff --git a/zig/src/families/deepseek_v41/graphs.zig b/zig/src/families/deepseek_v41/graphs.zig
+index 0be97b69..6700d8b3 100644
+--- a/zig/src/families/deepseek_v41/graphs.zig
++++ b/zig/src/families/deepseek_v41/graphs.zig
+@@ -111,7 +111,8 @@ pub fn bucketEnd(b: u32, size: u64, limit: u64, grow: f64) u64 {
+ 
+ /// `part`: 0 a whole window; 1 / 2 its head / tail graph (TF_DSV41_ROUND_GRAPH=split, round_graph.zig)
+ /// `loop_depth`: active recurrent-depth pass count (1 = stock, 2..3 = looped; part 1 always shares depth 1).
+-pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0, loop_depth: u8 = 1 };
++/// `topp_slot`: canonical MoE top-p tier slot (0 when all tiers share TF_DSV41_EXPERT_TOPP; distinct only when overrides differ).
++pub const Key = struct { rows: u32, ctx: u32, part: u8 = 0, loop_depth: u8 = 1, topp_slot: u8 = 0 };
+ 
+ pub const Cache = gc.Cache(Key);
+ 
+diff --git a/zig/src/families/deepseek_v41/loop_runtime.zig b/zig/src/families/deepseek_v41/loop_runtime.zig
+index 97b6e08e..fdcef935 100644
+--- a/zig/src/families/deepseek_v41/loop_runtime.zig
++++ b/zig/src/families/deepseek_v41/loop_runtime.zig
+@@ -1,12 +1,14 @@
+ //! GPU runtime for DeepSeek-V4.1 recurrent-depth LoRA (`sushi-dsv41-loop-v1`).
+ //!
+ //! Environment knobs (must match on every TP rank):
+-//!   TF_DS_LOOP_DIR       Path to exported sushi-dsv41-loop-v1 directory (loop.json, entry.safetensors, core/, coda/)
+-//!   TF_DS_LOOP           Recurrent depth T (1 = stock, 2 or 3 = looped; defaults to 2 when TF_DS_LOOP_DIR is set)
+-//!   TF_DS_LOOP_ZERO      "1" zeroes entry gates (gs, gm) and all LoRA B matrices for bit-exact Gate 0B identity proof
+-//!   TF_DS_LOOP_CD_OMEGA  LoopCD-Hidden extrapolation weight (f32, default 0.0 = off, e.g. 0.15)
+-//!   TF_DS_LOOP_CD_REF    LoopCD-Hidden reference pass: "prev" (default) or "first"
+-//!   TF_DS_LOOP_MODE      Per-request gating: "always" (default), "effort", "effort_think", "auto", "think"
++//!   TF_DS_LOOP_DIR         Path to exported sushi-dsv41-loop-v1 directory (loop.json, entry.safetensors, core/, coda/)
++//!   TF_DS_LOOP             Max recurrent depth T (1 = stock, 2 or 3 = looped; defaults to 2 when TF_DS_LOOP_DIR is set)
++//!   TF_DS_LOOP_HIGH        Recurrent depth T for reasoning_effort=high under tiered modes (1..TF_DS_LOOP; default min(2, TF_DS_LOOP))
++//!   TF_DS_LOOP_ZERO        "1" zeroes entry gates (gs, gm) and all LoRA B matrices for bit-exact Gate 0B identity proof
++//!   TF_DS_LOOP_CD_OMEGA    LoopCD-Hidden extrapolation weight at T=3 (and T=2 when T2_OMEGA unset? no: T2 defaults to 0.0)
++//!   TF_DS_LOOP_CD_T2_OMEGA LoopCD-Hidden extrapolation weight at T=2 (f32, default 0.0 = off)
++//!   TF_DS_LOOP_CD_REF      LoopCD-Hidden reference pass: "prev" (default) or "first"
++//!   TF_DS_LOOP_MODE        Per-request gating: "always" (default), "effort", "effort_flat", "effort_think", "tiered_think", "auto", "think"
+ 
+ const std = @import("std");
+ const cuda = @import("cuda");
+@@ -27,8 +29,10 @@ pub const entry_eps: f32 = 1e-6;
+ pub const EnvConfig = struct {
+     dir: ?[]const u8 = null,
+     depth: u8 = 1,
++    high_depth: u8 = 0,
+     zero: bool = false,
+     cd_omega: f32 = 0.0,
++    cd_t2_omega: f32 = 0.0,
+     cd_ref_first: bool = false,
+     mode: []const u8 = "always",
+ 
+@@ -48,6 +52,14 @@ pub const EnvConfig = struct {
+                 out.depth = d;
+             }
+         }
++        if (env.Process.get(.{}, "TF_DS_LOOP_HIGH")) |raw| {
++            const trimmed = std.mem.trim(u8, raw, " \t");
++            if (trimmed.len > 0) {
++                const hd = std.fmt.parseInt(u8, trimmed, 10) catch return error.UnsupportedLoopDepth;
++                if (hd < 1 or hd > 3) return error.UnsupportedLoopDepth;
++                out.high_depth = @min(hd, out.depth);
++            }
++        }
+         out.zero = try env.read(bool, "TF_DS_LOOP_ZERO", false);
+         if (env.Process.get(.{}, "TF_DS_LOOP_CD_OMEGA")) |raw| {
+             if (raw.len > 0) {
+@@ -56,6 +68,14 @@ pub const EnvConfig = struct {
+                 out.cd_omega = w;
+             }
+         }
++        if (env.Process.get(.{}, "TF_DS_LOOP_CD_T2_OMEGA")) |raw| {
++            const trimmed = std.mem.trim(u8, raw, " \t");
++            if (trimmed.len > 0) {
++                const w = std.fmt.parseFloat(f32, trimmed) catch return error.BadLoopCdOmega;
++                if (!std.math.isFinite(w)) return error.BadLoopCdOmega;
++                out.cd_t2_omega = w;
++            }
++        }
+         if (env.Process.get(.{}, "TF_DS_LOOP_CD_REF")) |raw| {
+             if (std.mem.eql(u8, raw, "first")) {
+                 out.cd_ref_first = true;
+@@ -68,7 +88,9 @@ pub const EnvConfig = struct {
+         if (env.Process.get(.{}, "TF_DS_LOOP_MODE")) |raw| {
+             const m = std.mem.trim(u8, raw, " \t");
+             if (m.len > 0) {
+-                if (!std.mem.eql(u8, m, "always") and !std.mem.eql(u8, m, "effort") and !std.mem.eql(u8, m, "effort_think") and !std.mem.eql(u8, m, "auto") and !std.mem.eql(u8, m, "think"))
++                if (!std.mem.eql(u8, m, "always") and !std.mem.eql(u8, m, "effort") and
++                    !std.mem.eql(u8, m, "effort_flat") and !std.mem.eql(u8, m, "effort_think") and
++                    !std.mem.eql(u8, m, "tiered_think") and !std.mem.eql(u8, m, "auto") and !std.mem.eql(u8, m, "think"))
+                     return error.BadLoopMode;
+                 out.mode = m;
+             }
+@@ -297,7 +319,7 @@ pub const Runtime = struct {
+         try weights_buf.upload(0, host_weights);
+         try stream.synchronize();
+         log.info(
+-            "rank {d}/{d} loaded {s}: depth={d} mode={s} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
++            "rank {d}/{d} loaded {s}: depth={d} mode={s} core=[{d},{d}) coda=[{d},{d}) scale={d:.2} omega={d:.3} t2_omega={d:.3} ref={s} zero={} weights={d:.1} MiB ws={d:.1} MiB",
+             .{
+                 rank,
+                 world,
+@@ -310,6 +332,7 @@ pub const Runtime = struct {
+                 rt.coda_end,
+                 rt.lora_scale,
+                 env_cfg.cd_omega,
++                env_cfg.cd_t2_omega,
+                 if (env_cfg.cd_ref_first) "first" else "prev",
+                 env_cfg.zero,
+                 @as(f64, @floatFromInt(w_total)) / (1024.0 * 1024.0),
+@@ -378,11 +401,11 @@ pub const Runtime = struct {
+         }
+     }
+ 
+-    /// Applies LoopCD-Hidden in place on `streams` using `cd_ref`.
+-    pub fn applyCd(rt: *const Runtime, r: *run.Runner, streams: u64, cd_ref: u64, n: usize) !void {
+-        if (rt.cfg.cd_omega == 0.0) return;
++    /// Applies LoopCD-Hidden in place on `streams` using `cd_ref` and depth-specific `omega`.
++    pub fn applyCd(rt: *const Runtime, r: *run.Runner, streams: u64, cd_ref: u64, n: usize, omega: f32) !void {
++        if (omega == 0.0) return;
+         const k = r.kernels.others(r.stream);
+-        try k.loopCdHidden(streams, cd_ref, streams, n * @as(usize, rt.hc_mult), rt.hidden, rt.cfg.cd_omega, entry_eps);
++        try k.loopCdHidden(streams, cd_ref, streams, n * @as(usize, rt.hc_mult), rt.hidden, omega, entry_eps);
+     }
+ 
+     /// Applies LoRA delta: Y[n, out_n] += (X[n, k] @ A[k, r]) @ B_scaled[r, out_n] using cuBLASLt BF16 Tensor Cores.
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..aae575d5 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -115,22 +115,43 @@ pub const Served = struct {
+         s.io = io;
+         s.m = m;
+         s.nd = .{};
+-        // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
++        // draft pricing: per-depth cached calibration and depth knobs (T=1..base_loop_depth; stored per depth in /cache/calib)
+         const knobs = calib_env.Knobs.fromEnv();
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
+-        var cal = try calib_env.load(gpa, io, knobs, want, 64);
+-        defer if (cal.path) |p| gpa.free(p);
+-        if (cal.source == .measure) {
+-            errdefer cal.costs.deinit(gpa);
+-            const got = try calib_gpu.boot(gpa, io, m, dir, knobs, want);
+-            cal.costs.deinit(gpa);
+-            cal.costs = got.costs;
+-            cal.source = .measured;
+-            if (cal.path) |p| gpa.free(p);
+-            cal.path = got.path;
++        const max_loop_d: u8 = @max(@as(u8, 1), @min(m.f.base_loop_depth, 3));
++        const calib_ctx: u64 = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit));
++        var depth_tables: [3]?costs_mod.Costs = @splat(null);
++        errdefer for (&depth_tables) |*entry| if (entry.*) |*dc| dc.deinit(gpa);
++        for (1..@as(usize, max_loop_d) + 1) |d_usize| {
++            const d_u8: u8 = @intCast(d_usize);
++            const tier_u8: u8 = if (d_u8 >= 3) 3 else d_u8;
++            if (max_loop_d > 1) try @import("forward_follow.zig").setLoopProfile(&m.f, d_u8, tier_u8);
++            const want_d: calib_env.Shape = .{
++                .slots = m.slots,
++                .world = m.f.comm.world(),
++                .dspark = m.pass != null,
++                .context = calib_ctx,
++                .id = calibConfigIdFor(dir, d_u8, &m.f),
++            };
++            var cal = try calib_env.load(gpa, io, knobs, want_d, 64);
++            defer if (cal.path) |p| gpa.free(p);
++            if (cal.source == .measure) {
++                errdefer cal.costs.deinit(gpa);
++                const got = try calib_gpu.boot(gpa, io, m, dir, knobs, want_d);
++                cal.costs.deinit(gpa);
++                cal.costs = got.costs;
++                cal.source = .measured;
++                if (cal.path) |p| gpa.free(p);
++                cal.path = got.path;
++            }
++            std.log.info("dsv41 draft costs (T={d}): {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ d_u8, cal.source, if (cal.path != null) " " else "", cal.path orelse "", cal.costs.windowMs(1), cal.costs.windowMs(16), cal.costs.draft });
++            depth_tables[d_usize - 1] = cal.costs;
++        }
++        if (max_loop_d > 1) {
++            const boot_tier: u8 = if (max_loop_d >= 3) 3 else max_loop_d;
++            try @import("forward_follow.zig").setLoopProfile(&m.f, max_loop_d, boot_tier);
+         }
+-        s.costs = cal.costs;
+-        std.log.info("dsv41 draft costs: {t}{s}{s}, verify 1 / 16 rows {d:.3} / {d:.3} ms, pass {d:.3} ms", .{ cal.source, if (cal.path != null) " " else "", cal.path orelse "", s.costs.windowMs(1), s.costs.windowMs(16), s.costs.draft });
++        s.costs = try depth_tables[max_loop_d - 1].?.clone(gpa);
++        errdefer s.costs.deinit(gpa);
+         var pass = m.draftPass() orelse s.nd.pass();
+         var tgt = m.gt.target();
+         s.phases = try ph.Phases.fromEnv(gpa);
+@@ -151,6 +172,12 @@ pub const Served = struct {
+         const copy_first_env = try @import("sys").environment.read(bool, "TF_DSV41_COPY_FIRST", false);
+         const copy_first = copy_first_env and ls.plan and ls.lookup;
+         s.x = try ln.Lanes.init(gpa, tgt, pass, s.costs, .{ .shape = gate_lanes.shapeOf(&m.f), .slots = m.slots, .siblings = trees.siblings, .sib_rows = trees.sib_rows, .dup = trees.dup, .depth = try calib_env.depthSettings(&calib_env.env), .lane_alloc = lane_alloc, .copy_first = copy_first, .spec = if (m.pass != null) try spec.Settings.fromEnv() else .{} });
++        errdefer s.x.deinit();
++        try s.x.policy.depth.installDepthCosts(depth_tables, max_loop_d, max_loop_d);
++        for (&depth_tables) |*entry| if (entry.*) |*dc| {
++            dc.deinit(gpa);
++            entry.* = null;
++        };
+         s.arena = std.heap.ArenaAllocator.init(gpa);
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
+         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
+@@ -235,18 +262,29 @@ pub const Served = struct {
+         return s;
+     }
+ 
+-    fn calibConfigId(dir: []const u8) u64 {
++    fn calibConfigIdFor(dir: []const u8, loop_depth: u8, f: *const @import("forward.zig").Forward) u64 {
+         var h = std.crypto.hash.sha2.Sha256.init(.{});
+-        h.update("dsv41-calib-v13-p0070\x00");
++        h.update("dsv41-calib-v14-loopdepth\x00");
+         h.update(dir);
+         h.update("\x00buckets=");
+         for (@import("rowtab.zig").buckets) |b| {
+             var tmp: [16]u8 = undefined;
+             h.update(std.fmt.bufPrint(&tmp, "{d},", .{b}) catch "");
+         }
++        var lbuf: [128]u8 = undefined;
++        const tier_idx: usize = @min(@as(usize, loop_depth), 3);
++        const eff_topp = f.tier_expert_topp[tier_idx];
++        var o_copy = f.opts;
++        o_copy.loop_depth = loop_depth;
++        const eff_omega = o_copy.effectiveLoopCdOmega();
++        h.update(std.fmt.bufPrint(&lbuf, "\x00loop_depth={d}\x00cd_omega={d:.4}\x00", .{ loop_depth, eff_omega }) catch "");
++        if (loop_depth > 1) {
++            h.update(std.fmt.bufPrint(&lbuf, "core={d}..{d},coda={d}\x00", .{ f.opts.loop_core_start, f.opts.loop_core_end, f.opts.loop_coda_end }) catch "");
++        }
++        h.update("eff_expert_topp=");
++        if (eff_topp) |tpv| h.update(std.fmt.bufPrint(&lbuf, "{d:.6}", .{tpv}) catch "");
+         h.update("\x00");
+         const keys = [_][:0]const u8{
+-            "TF_DSV41_EXPERT_TOPP",
+             "TF_DSV41_DS_EXPERT_TOPP",
+             "TF_DSV41_DS_EXPERT_TOPP_MODE",
+             "TF_DSV41_X3LD_EPI",
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index 3e01072a..af7cd1fa 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -135,10 +135,10 @@ pub const GpuTarget = struct {
+         return .{ .ptr = t, .vtable = &vtable };
+     }
+ 
+-    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks, .set_loop = setLoop };
++    const vtable: iface.Target.VTable = .{ .prefill = prefill, .window = window, .keep = keep, .taps = taps, .release = release, .release_checked = releaseChecked, .available = available, .admit = admit, .begin = begin, .piece = piece, .finish = finish, .tail = tail, .pieces = pieces, .replays = replays, .warm = warm, .first_mask = firstMask, .resumed = resumed, .missed = missed, .scored_prompt = scoredPrompt, .images = setImages, .key = setKey, .marks = setMarks, .set_loop_profile = setLoopProfile };
+ 
+-    fn setLoop(p: *anyopaque, active: bool) anyerror!void {
+-        return @import("forward_follow.zig").setLoopDepth(self_(p).f, active);
++    fn setLoopProfile(p: *anyopaque, depth: u8, topp_tier: u8) anyerror!void {
++        return @import("forward_follow.zig").setLoopProfile(self_(p).f, depth, topp_tier);
+     }
+ 
+     fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
+@@ -654,6 +654,9 @@ pub const GpuTarget = struct {
+         }
+         if (s.start != t.f.slot.pos) return error.NotAChain;
+         if (s.tokens.len > t.max_rows) return error.WindowRows;
++        if (s.loop_depth != null or s.topp_tier != null) {
++            try @import("forward_follow.zig").setLoopProfile(t.f, s.loop_depth orelse t.f.opts.loop_depth, s.topp_tier orelse t.f.active_topp_slot);
++        }
+         var masked: [gg.max_rows]gg.Row = undefined;
+         try t.stage(try gg.segmentRows(&masked, &.{s}));
+         try t.f.window(s.tokens);
+diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
+index 11c0a071..1a4a437f 100644
+--- a/zig/src/platform/environment_dsv41_rules.zig
++++ b/zig/src/platform/environment_dsv41_rules.zig
+@@ -125,6 +125,10 @@ pub const rules = [_]Rule{
+     .{ .name = "TF_DSV41_GRAPH_FLOOR_GIB", .scope = .dsv41, .kind = .real, .forms = "a finite GiB amount of at least 0" },
+     .{ .name = "TF_DSV41_GRAPH_COST_MIB", .scope = .dsv41, .kind = .real, .forms = "a finite MiB amount of at least 0" },
+     .{ .name = "TF_DSV41_EXPERT_TOPP", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number" },
++    .{ .name = "TF_DSV41_EXPERT_TOPP_OFF", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number (thinking-off MoE top-p override; >=1 or <=0 disables pruning)" },
++    .{ .name = "TF_DSV41_EXPERT_TOPP_T1", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number (T=1 thinking MoE top-p override; >=1 or <=0 disables pruning)" },
++    .{ .name = "TF_DSV41_EXPERT_TOPP_T2", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number (T=2 high-effort MoE top-p override; >=1 or <=0 disables pruning)" },
++    .{ .name = "TF_DSV41_EXPERT_TOPP_T3", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number (T=3 max-effort MoE top-p override; >=1 or <=0 disables pruning)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP", .scope = .dsv41, .kind = .real, .max = 1, .forms = "selective DSpark MoE top-p threshold in (0, 1) (unset = off)" },
+     .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
+     .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index d58c2587..b5eddbae 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -381,14 +381,25 @@ test "effortBudget and resolveThinkingBudget: zero inherits effort/global defaul
+     try std.testing.expectEqual(@as(u32, 1024), try resolveThinkingBudget(C{}, null, tf.raw_effort));
+ }
+ 
+-fn isHighEffort(effort: ?[]const u8) bool {
++pub const LoopPlan = struct {
++    think_depth: u8 = 0, // 0=configured max T, 1=T=1, 2=T=2, 3=T=3
++    answer_depth: u8 = 0,
++};
++
++fn isMaxEffort(effort: ?[]const u8) bool {
++    const e = effort orelse return false;
++    return std.ascii.eqlIgnoreCase(e, "xhigh") or std.ascii.eqlIgnoreCase(e, "max");
++}
++
++fn isHighOnlyEffort(effort: ?[]const u8) bool {
+     const e = effort orelse return false;
+-    return std.mem.eql(u8, e, "high") or std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max");
++    return std.ascii.eqlIgnoreCase(e, "high");
+ }
+ 
+-fn isLowEffort(effort: ?[]const u8) bool {
++fn isLowOrMedEffort(effort: ?[]const u8) bool {
+     const e = effort orelse return false;
+-    return std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "medium");
++    return std.ascii.eqlIgnoreCase(e, "none") or std.ascii.eqlIgnoreCase(e, "minimal") or
++        std.ascii.eqlIgnoreCase(e, "low") or std.ascii.eqlIgnoreCase(e, "medium");
+ }
+ 
+ fn loopRuntimeActive() bool {
+@@ -396,24 +407,78 @@ fn loopRuntimeActive() bool {
+     return std.mem.span(raw).len > 0;
+ }
+ 
+-/// Resolves per-request loop_policy (0=always, 1=off/T=1, 2=think_only) from TF_DS_LOOP_MODE.
+-fn resolveLoopPolicy(thinking: bool, effort: ?[]const u8) u8 {
+-    const raw = std.c.getenv("TF_DS_LOOP_MODE") orelse return 0;
+-    const mode = std.mem.trim(u8, std.mem.span(raw), " \t");
+-    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return 0;
+-    if (std.mem.eql(u8, mode, "auto")) {
+-        return if (!thinking or isLowEffort(effort)) 1 else 0;
+-    }
++fn parseClampedLoopDepth(raw: ?[]const u8, fallback: u8, cap: u8) u8 {
++    const s = std.mem.trim(u8, raw orelse return @min(fallback, cap), " \t");
++    if (s.len == 0) return @min(fallback, cap);
++    const d = std.fmt.parseInt(u8, s, 10) catch return @min(fallback, cap);
++    if (d < 1) return 1;
++    return @min(d, cap);
++}
++
++/// Resolves per-request (think_depth, answer_depth) from TF_DS_LOOP_MODE, TF_DS_LOOP_HIGH, and TF_DS_LOOP.
++pub fn resolveLoopPlanFor(mode_raw: ?[]const u8, high_raw: ?[]const u8, max_raw: ?[]const u8, thinking: bool, effort: ?[]const u8) LoopPlan {
++    const mode = std.mem.trim(u8, mode_raw orelse return .{}, " \t");
++    if (mode.len == 0 or std.mem.eql(u8, mode, "always")) return .{};
++    const max_d: u8 = if (max_raw != null) parseClampedLoopDepth(max_raw, 2, 3) else 3;
++    const high_d: u8 = parseClampedLoopDepth(high_raw, 2, max_d);
+     if (std.mem.eql(u8, mode, "effort")) {
+-        return if (thinking and isHighEffort(effort)) 0 else 1;
++        if (!thinking) return .{ .think_depth = 1, .answer_depth = 1 };
++        if (isMaxEffort(effort)) return .{ .think_depth = 0, .answer_depth = 0 };
++        if (isHighOnlyEffort(effort)) return .{ .think_depth = high_d, .answer_depth = high_d };
++        return .{ .think_depth = 1, .answer_depth = 1 };
+     }
+-    if (std.mem.eql(u8, mode, "think")) {
+-        return if (!thinking or isLowEffort(effort)) 1 else 2;
++    if (std.mem.eql(u8, mode, "effort_flat")) {
++        return if (thinking and (isHighOnlyEffort(effort) or isMaxEffort(effort)))
++            .{ .think_depth = 0, .answer_depth = 0 }
++        else
++            .{ .think_depth = 1, .answer_depth = 1 };
+     }
+     if (std.mem.eql(u8, mode, "effort_think")) {
+-        return if (thinking and isHighEffort(effort)) 2 else 1;
++        if (!thinking) return .{ .think_depth = 1, .answer_depth = 1 };
++        if (isMaxEffort(effort)) return .{ .think_depth = 0, .answer_depth = 1 };
++        if (isHighOnlyEffort(effort)) return .{ .think_depth = high_d, .answer_depth = 1 };
++        return .{ .think_depth = 1, .answer_depth = 1 };
+     }
+-    return 0;
++    if (std.mem.eql(u8, mode, "tiered_think")) {
++        if (!thinking) return .{ .think_depth = 1, .answer_depth = 1 };
++        if (isMaxEffort(effort)) return .{ .think_depth = 0, .answer_depth = high_d };
++        if (isHighOnlyEffort(effort)) return .{ .think_depth = high_d, .answer_depth = high_d };
++        return .{ .think_depth = 1, .answer_depth = 1 };
++    }
++    if (std.mem.eql(u8, mode, "auto")) {
++        if (!thinking or isLowOrMedEffort(effort)) return .{ .think_depth = 1, .answer_depth = 1 };
++        if (isHighOnlyEffort(effort)) return .{ .think_depth = high_d, .answer_depth = high_d };
++        return .{ .think_depth = 0, .answer_depth = 0 };
++    }
++    if (std.mem.eql(u8, mode, "think")) {
++        if (!thinking or isLowOrMedEffort(effort)) return .{ .think_depth = 1, .answer_depth = 1 };
++        if (isHighOnlyEffort(effort)) return .{ .think_depth = high_d, .answer_depth = 1 };
++        return .{ .think_depth = 0, .answer_depth = 1 };
++    }
++    return .{};
++}
++
++fn resolveLoopPlan(thinking: bool, effort: ?[]const u8) LoopPlan {
++    const mode = if (std.c.getenv("TF_DS_LOOP_MODE")) |p| std.mem.span(p) else null;
++    const high = if (std.c.getenv("TF_DS_LOOP_HIGH")) |p| std.mem.span(p) else null;
++    const max_t = if (std.c.getenv("TF_DS_LOOP")) |p| std.mem.span(p) else null;
++    return resolveLoopPlanFor(mode, high, max_t, thinking, effort);
++}
++
++test "resolveLoopPlanFor: tiered effort maps low/med->T=1, high->T=2, xhigh/max->T=max and supports post-think gearshifts" {
++    // Tiered effort mode with TF_DS_LOOP=3 (default TF_DS_LOOP_HIGH=2)
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 1, .answer_depth = 1 }, resolveLoopPlanFor("effort", null, "3", false, "max"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 1, .answer_depth = 1 }, resolveLoopPlanFor("effort", null, "3", true, "low"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 1, .answer_depth = 1 }, resolveLoopPlanFor("effort", null, "3", true, "medium"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 2, .answer_depth = 2 }, resolveLoopPlanFor("effort", null, "3", true, "high"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 0, .answer_depth = 0 }, resolveLoopPlanFor("effort", null, "3", true, "xhigh"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 0, .answer_depth = 0 }, resolveLoopPlanFor("effort", null, "3", true, "max"));
++    // Explicit TF_DS_LOOP_HIGH override and post-think gearshift modes
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 3, .answer_depth = 3 }, resolveLoopPlanFor("effort", "3", "3", true, "high"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 2, .answer_depth = 1 }, resolveLoopPlanFor("effort_think", null, "3", true, "high"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 0, .answer_depth = 1 }, resolveLoopPlanFor("effort_think", null, "3", true, "max"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 0, .answer_depth = 2 }, resolveLoopPlanFor("tiered_think", null, "3", true, "max"));
++    try std.testing.expectEqual(LoopPlan{ .think_depth = 0, .answer_depth = 0 }, resolveLoopPlanFor("effort_flat", null, "3", true, "high"));
+ }
+ 
+ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
+@@ -535,10 +600,19 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+         }
+     }
+     const requested_effort = input.requested_effort orelse asked orelse srv.config.reasoning_effort;
+-    request.loop_policy = resolveLoopPolicy(thinking, requested_effort);
++    const loop_plan = resolveLoopPlan(thinking, requested_effort);
++    request.thinking_enabled = thinking;
++    request.loop_think_depth = loop_plan.think_depth;
++    request.loop_answer_depth = if (reasoning and srv.think_close_end != null) loop_plan.answer_depth else loop_plan.think_depth;
+     const salt = if (input.cache_salt != 0) input.cache_salt else cx.cache_salt;
+-    const effective_salt: u64 = if (loopRuntimeActive() and request.loop_policy == 1 and srv.info.cache_salt)
+-        (salt ^ @as(u64, 0x4c4f4f50_5431_0001))
++    const depth_salt: u64 = switch (request.loop_think_depth) {
++        1 => 0x4c4f4f50_5431_0001,
++        2 => 0x4c4f4f50_5432_0002,
++        3 => 0x4c4f4f50_5433_0003,
++        else => 0,
++    };
++    const effective_salt: u64 = if (loopRuntimeActive() and depth_salt != 0 and srv.info.cache_salt)
++        (salt ^ depth_salt)
+     else
+         salt;
+     if (effective_salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), effective_salt);
+@@ -565,7 +639,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+             if (budget > 0) request.think_budget = budget;
+             request.think_close = srv.think_close;
+             request.think_end = srv.think_close_end;
+-        } else if (request.loop_policy == 2 and srv.think_close_end != null) {
++        } else if (request.loop_think_depth != request.loop_answer_depth and srv.think_close_end != null) {
+             request.think_end = srv.think_close_end;
+         }
+         @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
+-- 
+2.43.0
+

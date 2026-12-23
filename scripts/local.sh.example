@@ -70,12 +70,20 @@ WORKER=user@192.0.2.2          # SSH target of the second Spark (key-based: ssh-
 # (existing prepared files are still read if present; saves disk on 1 TB nodes).
 # PREPARED_WRITE=0
 
-# Optional recurrent-depth LoRA (sushi-dsv41-loop-v1, patch 0900):
+# Optional recurrent-depth LoRA (sushi-dsv41-loop-v1, patches 0900-0904):
 # When LOOP_DIR is set, start.sh syncs the adapter folder to the worker and
 # mounts it at /loop:ro on both ranks. Leave unset for stock T=1 behavior.
 # LOOP_DIR=/path/to/exported-loop-adapter
-# LOOP_PASSES=3          # 1, 2, or 3 core passes (L24..L35)
-# LOOP_MODE=effort       # always | effort (high/xhigh/max only) | effort_think (gearshift to T=1 after </think>) | auto | think
+# LOOP_PASSES=3          # max core passes (L24..L35): 1, 2, or 3
+# LOOP_MODE=effort_think # always | effort | effort_think (recommended: <think>-only looping, T=1 after </think>) | tiered_think | effort_flat | auto | think
+# LOOP_HIGH=2            # core passes on reasoning_effort=high (default 2; xhigh/max use LOOP_PASSES=3)
 # LOOP_ZERO=0            # 1 = identity parity fixture mode
-# LOOP_CD_OMEGA=0.15     # optional Loop Contrastive Decoding weight
-# LOOP_CD_REF=prev       # optional LoopCD reference pass: prev (default) or first
+# LOOP_CD_OMEGA=0.15     # Loop Contrastive Decoding weight at T=3
+# LOOP_CD_T2_OMEGA=0.0   # Loop Contrastive Decoding weight at T=2 (default 0.0)
+# LOOP_CD_REF=prev       # LoopCD reference pass: prev (default) or first
+# LOOP_GUARD=1           # close verbatim repetition loops inside <think>
+# Optional per-tier routed MoE top-p overrides (default inherits EXPERT_TOPP=0.85):
+# EXPERT_TOPP_OFF=0.85
+# EXPERT_TOPP_T1=0.85
+# EXPERT_TOPP_T2=0.85
+# EXPERT_TOPP_T3=0.85

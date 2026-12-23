@@ -4,25 +4,22 @@
   <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
-> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`) + adaptive `LOOP_MODE=effort` gating (`0901`) + `LoopCD` for **DeepSeek-V4.1-Flash-1214** — hitting **`90.9%` (`30/33`) LiveCodeBench v6 `all33` (`+4.0%` Hard, `20/20` tool gate, `1M` ctx)** at `high`/`max` effort while keeping **`102–111 tok/s`** full `T=1` speed on `low`/`medium`/non-thinking requests, plus `v1.5.2` zero-rebuild memory reclaim (`~3.5–5.2 GiB/Spark` saved). See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, forked & rebased on [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`–`0904`) — tiered `LOOP_MODE=effort_think` (`<think>`-only phase-gating: `T=1` on `low`/`med`, `T=2` on `high`, `T=3 + LoopCD` on `xhigh`/`max`, dropping to stock `T=1` after `</think>`), per-depth `calib-zig` cost tables, short-prefill `l2pf` CUDA graph capture isolation, mixed-depth batching, and dynamic `lora_rank` / 7-site `wo_a`-free adapter loading — hitting **`97.0%` (`32/33`, `0` wrong) LiveCodeBench v6 `all33` @ 64K** (`90.9%` `30/33` @ 32K), **`94.7%` (`18/19`) `Agentic19` @ 64K** (`68.4%` `13/19` @ 8K, beating stock `12/19`), and **`20/20` `tool_gate.py` in `28.4s`** (`3.5×` faster) with `1M` ctx on `v1` (`v41-1214-step000060`). See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits (`@jasontitus`, `@0xmagnus`, `@Blackwellboy`, `@Mikehutu`, MiaAI-Lab, `ashhart/TensorFold`), and download the `v1` adapters at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
 
-## Verified Benchmarks — Looped `v41-1214` vs Stock `1214-DERISKED`
+## Verified Benchmarks — Looped `v41-1214` (`v1`) vs Stock `1214-DERISKED`
 
-Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE `v1.5.1`, `DSpark` drafts on, `1M` context, `4` slots, identical `temp=1.0`, `seed=42`):
+Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE `v1.5.2` + patches `0900`–`0904`, `DSpark` drafts on, `1M` context, `4` slots, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_GUARD=1`, `GRAPHS_MAX=36`):
 
-| Benchmark | Stock `1214-DERISKED` (`T=1`) | `v41-1214` (`T=3, ω=0.0`) | **`v1.5.1 + v41-1214` (`T=3, LoopCD ω=0.15`)** | Delta vs Stock |
+| Benchmark | Stock `1214-DERISKED` (`T=1`) | Pre-Patch `v1` (`0900`–`0901`, `T=3`) | **Patched `v1` (`0900`–`0904`, `effort_think`)** | Delta vs Stock |
 |---|---:|---:|---:|---|
-| **`LiveCodeBench v6 all33 @ 32K`** | `29/33` (`87.9%`) | `29/33` (`87.9%`) | **`30/33` (`90.9%`)** | **`+3.0%` (`+1` win, `0` regressions)** |
-| ↳ **LCB v6 Hard (`25` items)** | `21/25` (`84.0%`) | `21/25` (`84.0%`) | **`22/25` (`88.0%`)** | **`+4.0%`** |
-| ↳ **LCB v6 Medium (`8` items)** | `8/8` (`100%`) | `8/8` (`100%`) | **`8/8` (`100%`)** | `—` |
-| ↳ **LCB v6 AtCoder (`24` items)** | `20/24` (`83.3%`) | `21/24` (`87.5%`) | **`21/24` (`87.5%`)** | **`+4.2%`** (solved `abc390_g`) |
-| ↳ **LCB v6 LeetCode (`9` items)** | `9/9` (`100%`) | `8/9` (`88.9%`) | **`9/9` (`100%`)** | `—` |
-| ↳ **LCB v6 Median Tokens (all 33)** | `10,483` | `10,360` | **`9,855`** | **`-6.0%` fewer tokens** |
+| **`LiveCodeBench v6 all33 @ 64K`** | — *(FP8 Stock `lcb53`: `92.5%`)* | — | **`32/33` (`97.0%`, `0` wrong, `1` cap hit)** | **`24/25` (`96%`) Hard, `9/9` LeetCode** |
+| **`LiveCodeBench v6 all33 @ 32K` (`high`)** | `29/33` (`87.9%`) | **`30/33` (`90.9%`)** | **`30/33` (`90.9%`)** *(at `effort=high` `T=3`)* | **`+3.0%` (`+4.0%` Hard, `-6.0%` median tok)** |
+| **`Agentic19` @ 64K (`high` / `T=2`)** | *(FP8 Stock: `15/19` `78.9%`)* | — | **`18/19` (`94.7%`, `19/19` public pass)** | **`+15.8 pp` over FP8 Stock!** |
+| **`Agentic19` @ 8K cap (`high` / `T=2`)** | `12/19` (`63.2%`) | `11/19` (`57.9%`, `79.4 tok/s`) | **`13/19` (`68.4%`, `110.6 tok/s`)** | **`+5.2 pp` vs Stock (`+39%` faster vs pre-patch!)** |
 | **Held-Out Val NLL (24 rows)** | `0.4404` | `0.4023` | **`0.4023`** | **`-0.0381` nats** |
-| **`tool_gate.py` (20 strict cases)** | `20/20` (`30.1s`) | `20/20` (`42.9s`) | **`20/20`** (`41.3s`, `0` derailments) | Zero tool/schema regression |
-| **Zero-Identity Parity (`T=3`)** | Reference | PASS | **PASS** | Greedy parity verified |
-| **Single-Stream Code (`T=1`, `off`/`low`/`med`)** | `~102–112 tok/s` | `46–52 tok/s` (`always`) | **`102–112 tok/s`** (`LOOP_MODE=effort`) | Full stock speed preserved! |
-| **Single-Stream Code (`T=3`, `high`/`max`)** | `~102–112 tok/s` | `46–52 tok/s` | **`~65.5 tok/s`** (`v1.5.1` graphed) | `3×` passes through `L24–35` |
+| **`tool_gate.py` (20 strict cases)** | `20/20` (`30.1s`) | `20/20` (`41.3s`–`100s`) | **`20/20`** (**`28.4s`**, `0` derailments) | **`3.5×` faster**, zero regressions |
+| **4-Slot Mixed-Effort CUDA Graph Audit** | — | — | **`0` graph drops / cache clears** | Short-prefill `l2pf` + mixed-depth verified |
+| **Zero-Identity Parity (`T=3 == T=1`)** | Reference | PASS | **PASS** | Bit-exact greedy parity verified |
 
 ### Throughput & Prefill (`tools/bench.py`, `LOOP_MODE=effort`, `0` errors)
 
@@ -48,20 +45,25 @@ Standard LLMs spend the exact same fixed layer depth on every token. **Recurrent
 1. **Deeper Latent Computation (`3×` Core Passes):** Layers **`24–35`** (the middle 12 reasoning blocks) loop **`T=3` times per token**, expanding effective reasoning depth from 40 layers to **64 layers** using the exact same resident weights already in unified memory.
 2. **Learned Per-Stream Entry Gates + Frozen Readout:** Tiny `rank=128` entry gates blend the carried recurrent state back into the post-prelude anchor across all 4 `mHC` streams, while `rank=16` LoRA adapters steer core (`L24–35`) and coda (`L36–37`) layers. Readout layers **`L38–39` stay completely frozen** — preserving DeepSeek's native `DSpark` speculative drafter, clean `<think>` termination, and **`20/20`** strict tool calling.
 3. **LoopCD Contrastive Sharpening (`ω=0.15`):** Before the final coda layers, hidden-state contrastive decoding ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)) amplifies the exact refinement delta between pass 3 and pass 2 — lifting hard coding accuracy (`+4.0%` on LCB Hard) while **cutting median reasoning length by `-6.0%`** (reaching the right answer in fewer tokens).
-4. **Adaptive Effort Gating (`0901`, `LOOP_MODE=effort`):** Only `high` / `xhigh` / `max` reasoning requests pay the `T=3` recurrence cost (`~65.5 tok/s` warm code), while `none` / `low` / `medium` and non-thinking requests automatically drop to pure stock `T=1` (**`102–112 tok/s`**) in lockstep across both Sparks with isolated prefix KV caches. Use `LOOP_MODE=effort_think` to also gearshift back to `T=1` once `</think>` closes.
-5. **Ideal Fit for 2× DGX Sparks:** The entire adapter is only **`31.5M` parameters (`111 MiB` download, `~132 MiB/rank` live RAM)** with **zero additional KV cache**, preserving full **1,048,576-token (1M) context across 4 concurrent streams** on top of [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`0001`–`0118` + `0900`–`0901`, including `v1.5.2`'s `~3.5–5.2 GiB/Spark` memory reclaim defaults).
+4. **Tiered `<think>`-Only Phase-Gating & Per-Depth Calibration (`0902`–`0904`, `LOOP_MODE=effort_think`):**
+   - `none` / `low` / `medium` and non-thinking requests run pure stock `T=1`; `high` runs fast **`T=2` (`LoopCD=0.0`)** inside `<think>`; `xhigh` / `max` runs full **`T=3 + LoopCD=0.15`** inside `<think>` — and **all tiers gearshift straight back to stock `T=1` after `</think>`** for code blocks, JSON/DSML tool calls, and final answers.
+   - Separate per-depth `calib-zig-*.json` verify cost tables (`T=1` `23.7 ms`, `T=2` `31.0 ms`, `T=3` `38.5 ms`) eliminate depth-contaminated speculative draft pricing, while `0902` isolates short-prefill `l2pf` graph capture (`0` graph cache drops under 4-slot mixed-effort traffic) and `0904` adds dynamic `lora_rank` + `wo_a`-free 7-site adapter support.
+5. **Ideal Fit for 2× DGX Sparks:** The entire `v1` adapter is only **`31.5M` parameters (`111 MiB` download, `~132 MiB/rank` live RAM)** with **zero additional KV cache**, preserving full **1,048,576-token (1M) context across 4 concurrent streams** (`GRAPHS_MAX=36`) on top of [MiaAI-Lab `v1.5.2`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks) (`0001`–`0118` + `0900`–`0904`, including `v1.5.2`'s `~3.5–5.2 GiB/Spark` memory reclaim defaults).
 
-### Quickstart (LoopLoRA Weights + `v1.5.2` Runtime)
+### Quickstart (`v1` LoopLoRA Weights + `v1.5.2` & `0900`–`0904` Runtime)
 
 ```bash
-git clone https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
+git clone -b loop https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
 cd Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks
 mkdir -p ./adapters
 curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-step000060.tar.gz \
   | tar -xzf - -C ./adapters
 
 ./scripts/prepare.sh
-POOL_TOKENS=1048576 LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" LOOP_PASSES=3 LOOP_MODE=effort LOOP_CD_OMEGA=0.15 ./start.sh
+POOL_TOKENS=1048576 \
+LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
+LOOP_PASSES=3 LOOP_MODE=effort_think LOOP_HIGH=2 LOOP_CD_OMEGA=0.15 LOOP_CD_T2_OMEGA=0.0 LOOP_GUARD=1 \
+./start.sh
 ```
 
 > Full training details, adapter artifacts, and credits (`@jasontitus`, `@Mikehutu`, LoopCD, MiaAI-Lab, `ashhart/TensorFold`, DeepSeek, `spark-ds41f`) are in **[`LOOP.md`](./LOOP.md)** and on Hugging Face at **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
