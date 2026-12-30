@@ -2,7 +2,7 @@
 
 # Looped DeepSeek-V4.1-Flash-1214 on 2× NVIDIA DGX Sparks
 
-Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-upstream/0900`–`0904`) + two-rank launcher hooks rebased cleanly on **MiaAI-Lab `v1.6.1` + `0136`** (`0001`–`0136` + `0900`–`0904`), paired with our on-policy trained **`1214` LoopLoRA** weights on Hugging Face: **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
+Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-upstream/0900`–`0905`) + two-rank launcher hooks rebased cleanly on **MiaAI-Lab `v1.6.1` + `0136`** (`0001`–`0136` + `0900`–`0905`), paired with our on-policy trained **`1214` LoopLoRA** weights on Hugging Face: **[`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA)**.
 
 ---
 
@@ -15,6 +15,7 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
   - `LOOP_MODE=effort_think` (recommended): `none`/`low`/`medium` $\to$ stock `T=1`; `high` $\to$ `T=2` (`LOOP_HIGH=2`, `LOOP_CD_T2_OMEGA=0.0`) inside `<think>`; `xhigh`/`max` $\to$ `T=3 + LoopCD 0.15` inside `<think>`; **all tiers drop straight to stock `T=1` after `</think>`**.
   - Measures and caches separate `calib-zig-*.json` verify cost tables per depth (`T=1`: `23.7 ms`, `T=2`: `31.0 ms`, `T=3`: `38.5 ms`) with `GRAPHS_MAX=36` so all three depth graph families stay resident simultaneously, plus optional `EXPERT_TOPP_{OFF,T1,T2,T3}` overrides.
 - **Dynamic Rank & `wo_a`-Free 7-Site Loader (`0904`):** Supports dynamic `lora_rank` (`1..256`), `entry_rank` (`1..512`), 7-site `wo_a`-free or 8-site adapters, and both `"trainer"` and `"sushi"` `lora_round` manifests.
+- **Fused Rank-16 LoRA B-Projection & `shared_w2` Residual-Add Kernels (`0905`):** Custom shared-memory/register CUDA kernels (`dsv41_loop_lora_r16_b_bf16/f32`, `loop_lora_add`) replace `K=16` cuBLASLt GEMMs on decode (`m<=64`) and fuse `shared_w2` LoRA B + residual accumulate (eliminating intermediate `sh_y` DRAM round-trips; automatic cuBLASLt fallback for `rank != 16` or `m > 64`). Combined with Mia `v1.6.1` `0131`–`0132`, single-stream 640-tok code decode rises to **`97.6` (`low` `T=1`) / `61.9` (`high` `T=2`) / `52.6` (`max` `T=3`) tok/s** (`+11.4%` / `+14.5%` / `+5.9%`).
 - **Full 2× DGX Spark Stack (`v1.6.1` + `0136`):** Includes bit-exact `C=1` decode turbo (`0131`), CUDA `_fuse_dec`/`rot_in` (`0132`), graph capture resilience (`0134`–`0135`), DSML/tool fixes (`0123`/`0124`/`0133`/`0136`), zero-rebuild engine memory reclaim (`~3.5–5.2 GiB/Spark` saved), dual-rail 200 GbE RoCE (`ext-verbs/TD inline`), `1,048,576`-token (1M) native context across 4 slots, `LOOP_GUARD=1` repetition guard, multi-stage BuildKit Docker build, and streaming GPU vision sidecar (`VISION_ON_WORKER=auto`).
 
 ---
@@ -58,17 +59,19 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 git clone -b loop https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
 cd Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks
 
-# 2. Download and unpack the primary v41-1214-step000060 adapter (~111 MiB)
+# 2. Download and unpack the recommended v41-1214-v2-dpo-step000025 adapter (~112 MiB)
+#    (or v41-1214-step000060.tar.gz for v1)
 mkdir -p ./adapters
-curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-step000060.tar.gz \
+curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-v2-dpo-step000025.tar.gz \
   | tar -xzf - -C ./adapters
 
 # 3. Configure scripts/local.sh (copy from scripts/local.sh.example) and build once
 ./scripts/prepare.sh
 
 # 4. Launch with tiered <think>-only looping (T=2 on high, T=3+LoopCD on xhigh/max, stock T=1 otherwise & after </think>)
-POOL_TOKENS=1048576 \
-LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
+POOL_TOKENS=2097152 \
+VISION_ON_WORKER=auto \
+LOOP_DIR="$(pwd)/adapters/v41-1214-v2-dpo-step000025" \
 LOOP_PASSES=3 \
 LOOP_MODE=effort_think \
 LOOP_HIGH=2 \
@@ -78,7 +81,7 @@ LOOP_GUARD=1 \
 ./start.sh
 ```
 
-To persist these defaults across restarts, add `POOL_TOKENS=1048576`, `LOOP_DIR=...`, `LOOP_PASSES=3`, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_CD_OMEGA=0.15`, `LOOP_CD_T2_OMEGA=0.0`, and `LOOP_GUARD=1` to `scripts/local.sh`.
+To persist these defaults across restarts, add `POOL_TOKENS=2097152`, `VISION_ON_WORKER=auto`, `LOOP_DIR=...`, `LOOP_PASSES=3`, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_CD_OMEGA=0.15`, `LOOP_CD_T2_OMEGA=0.0`, and `LOOP_GUARD=1` to `scripts/local.sh`.
 
 ---
 

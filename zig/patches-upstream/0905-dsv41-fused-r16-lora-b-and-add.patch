@@ -1,0 +1,334 @@
+From 6412aff49e9b5ce866bbc03fc7f8a14e6b20483a Mon Sep 17 00:00:00 2001
+From: unpopulist <321953342+unpopulist@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:35:31 -0600
+Subject: [PATCH] dsv41: fused rank-16 LoRA B-projection and shared_w2
+ residual-add kernels (0905)
+
+---
+ zig/kernels/cuda/deepseek_v41/glue.cu         | 75 +++++++++++++++++++
+ zig/src/core/contract/dsv41_pending_2.zig     |  2 +
+ zig/src/families/deepseek_v41/block_moe.zig   |  3 +-
+ .../deepseek_v41/catalog_geometry.zig         |  2 +
+ .../families/deepseek_v41/forward_glue.zig    | 24 ++++++
+ .../deepseek_v41/kernels_glue_ops.zig         | 32 ++++++++
+ zig/src/families/deepseek_v41/kernels_ops.zig |  6 ++
+ .../families/deepseek_v41/loop_runtime.zig    | 72 ++++++++++++++++++
+ 8 files changed, 214 insertions(+), 2 deletions(-)
+
+diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
+index ca34a7d5..4bbb58e4 100644
+--- a/zig/kernels/cuda/deepseek_v41/glue.cu
++++ b/zig/kernels/cuda/deepseek_v41/glue.cu
+@@ -1539,4 +1539,79 @@ dsv41_loop_f32_to_bf16(const float* __restrict__ src, unsigned short* __restrict
+     }
+ }
+ 
++// Fused rank-16 BF16 LoRA B-projection + optional BF16 residual add into BF16 dst:
++//   dst[m, col] = bf16(float(dst[m, col]) + (src_add ? float(src_add[m, col]) : 0.0f) + sum_{k=0..15} float(mid[m, k]) * float(b[k, col]))
++// Requires rows <= 64, r == 16. Grid = ceil(cols / 128), Block = 128.
++// Replaces K=16 cuBLASLt GEMM across all decode LoRA sites and eliminates sh_y DRAM round-trip on unfused shared_w2.
++extern "C" __global__ void __launch_bounds__(128)
++dsv41_loop_lora_r16_b_bf16(const unsigned short* __restrict__ mid,
++                           const unsigned short* __restrict__ b,
++                           const unsigned short* __restrict__ src_add,
++                           unsigned short* __restrict__ dst,
++                           int rows, int cols, int dst_stride, int src_stride) {
++    __shared__ float smid[64][16];
++    const int total_mid = rows * 16;
++    for (int idx = (int)threadIdx.x; idx < total_mid; idx += 128) {
++        smid[idx >> 4][idx & 15] = loop_bf16_to_f32(mid[idx]);
++    }
++    __syncthreads();
++
++    const int col = (int)blockIdx.x * 128 + (int)threadIdx.x;
++    if (col >= cols) return;
++
++    float wb[16];
++#pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        wb[k] = loop_bf16_to_f32(b[(long long)k * cols + col]);
++    }
++
++    for (int m = 0; m < rows; ++m) {
++        unsigned short* d_ptr = dst + (long long)m * dst_stride + col;
++        float acc = loop_bf16_to_f32(*d_ptr);
++        if (src_add != nullptr) {
++            acc += loop_bf16_to_f32(src_add[(long long)m * src_stride + col]);
++        }
++#pragma unroll
++        for (int k = 0; k < 16; ++k) {
++            acc = fmaf(smid[m][k], wb[k], acc);
++        }
++        *d_ptr = loop_f32_to_bf16(acc);
++    }
++}
++
++// Fused rank-16 BF16 LoRA B-projection + optional BF16 residual add into FP32 dst:
++//   dst[m, col] += (src_add ? float(src_add[m, col]) : 0.0f) + sum_{k=0..15} float(mid[m, k]) * float(b[k, col])
++// Requires rows <= 64, r == 16. Grid = ceil(cols / 128), Block = 128.
++extern "C" __global__ void __launch_bounds__(128)
++dsv41_loop_lora_r16_b_f32(const unsigned short* __restrict__ mid,
++                          const unsigned short* __restrict__ b,
++                          const unsigned short* __restrict__ src_add,
++                          float* __restrict__ dst,
++                          int rows, int cols, int dst_stride, int src_stride) {
++    __shared__ float smid[64][16];
++    const int total_mid = rows * 16;
++    for (int idx = (int)threadIdx.x; idx < total_mid; idx += 128) {
++        smid[idx >> 4][idx & 15] = loop_bf16_to_f32(mid[idx]);
++    }
++    __syncthreads();
++
++    const int col = (int)blockIdx.x * 128 + (int)threadIdx.x;
++    if (col >= cols) return;
++
++    float wb[16];
++#pragma unroll
++    for (int k = 0; k < 16; ++k) {
++        wb[k] = loop_bf16_to_f32(b[(long long)k * cols + col]);
++    }
++
++    for (int m = 0; m < rows; ++m) {
++        float acc = src_add ? loop_bf16_to_f32(src_add[(long long)m * src_stride + col]) : 0.0f;
++#pragma unroll
++        for (int k = 0; k < 16; ++k) {
++            acc = fmaf(smid[m][k], wb[k], acc);
++        }
++        dst[(long long)m * dst_stride + col] += acc;
++    }
++}
++
+ }  // namespace dsv41_glue
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 2e2013fc..499f0604 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -374,4 +374,6 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16_to_f32", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16_to_f32", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "dsv41_glue dsv41_loop_f32_to_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_f32_to_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_lora_r16_b_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_lora_r16_b_bf16", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_lora_r16_b_f32", .image = "dsv41_glue", .symbol = "dsv41_loop_lora_r16_b_f32", .threads = 128, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+ };
+diff --git a/zig/src/families/deepseek_v41/block_moe.zig b/zig/src/families/deepseek_v41/block_moe.zig
+index aa362935..c657ab31 100644
+--- a/zig/src/families/deepseek_v41/block_moe.zig
++++ b/zig/src/families/deepseek_v41/block_moe.zig
+@@ -367,8 +367,7 @@ fn unfusedShared(e: *E, L: u32, x: Arg, out: Arg, I: i64, D: i64, limit: Arg) !v
+     try e.loopLora(x, sh_u, L, .shared_w3, 0);
+     try e.glue("loop_swiglu_bf16", &.{ sh_g, sh_u, sh_act, limit });
+     try e.fused("sh_d", &.{.{ .w = sh_w2, .x = sh_act, .y = sh_y, .k = @intCast(I), .n = @intCast(D) }});
+-    try e.loopLora(sh_act, sh_y, L, .shared_w2, 0);
+-    try e.glue(if (e.o.r1) "loop_add_bf16" else "loop_add_bf16_to_f32", &.{ out, sh_y });
++    try e.glue("loop_lora_add", &.{ sh_act, sh_y, out, .{ .i = L }, .{ .i = @intFromEnum(@import("names.zig").Proj.shared_w2) }, .{ .i = 0 } });
+ }
+ 
+ /// Engram (layers 1 and 14), before the layer's first mHC site: wkv over the hashed rows, gated fusion into streams.
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index d2aca7a4..82c78c7f 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -71,6 +71,8 @@ pub fn operators(f: dk.ops.Functions) void {
+     if (f.ds_cands_merge) |fun| note(fun, 512, 0, 1);
+     if (f.ds_cands_merge_markov) |fun| note(fun, 512, 0, 1);
+     if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
++    if (f.loop_lora_r16_b_bf16) |fun| note(fun, 128, 0, 1);
++    if (f.loop_lora_r16_b_f32) |fun| note(fun, 128, 0, 1);
+ }
+ fn gm(f: dk.exl3.Gm) void {
+     note(f.f, f.threads, f.smem, 1);
+diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
+index 13962ff9..077fe55b 100644
+--- a/zig/src/families/deepseek_v41/forward_glue.zig
++++ b/zig/src/families/deepseek_v41/forward_glue.zig
+@@ -208,6 +208,30 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+             const omega: f32 = if (x.len >= 3) @floatCast(x[2].arg.f) else lp.cfg.cd_omega;
+             return lp.applyCd(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]), omega);
+         }
++        if (std.mem.eql(u8, step, "loop_lora_add")) {
++            const xt = x[0].arg.t;
++            const st_add = x[1].arg.t;
++            const dt = x[2].arg.t;
++            const layer: u32 = @intCast(x[3].arg.i);
++            const proj: @import("names.zig").Proj = @enumFromInt(@as(u8, @intCast(x[4].arg.i)));
++            const group: u32 = @intCast(x[5].arg.i);
++            return lp.applyLoraAdd(
++                r,
++                layer,
++                proj,
++                group,
++                try r.tensorAddr(xt),
++                @intCast(xt.stride[0]),
++                xt.dt == .f32,
++                try r.tensorAddr(st_add),
++                @intCast(st_add.stride[0]),
++                try r.tensorAddr(dt),
++                @intCast(dt.stride[0]),
++                dt.dt == .f32,
++                @intCast(xt.shape[0]),
++                @intCast(dt.shape[1]),
++            );
++        }
+         if (std.mem.eql(u8, step, "loop_lora")) {
+             const xt = x[0].arg.t;
+             const yt = x[1].arg.t;
+diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+index d06dbd14..13004952 100644
+--- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
+@@ -702,3 +702,35 @@ pub fn loopF32ToBf16(o: Ops, src: u64, dst: u64, count: usize) !void {
+     a.add(@as(i64, @intCast(count)));
+     try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
+ }
++
++pub fn loopLoraR16BBf16(o: Ops, mid: u64, b: u64, src_add: u64, dst: u64, rows: usize, cols: usize, dst_stride: usize, src_stride: usize) !void {
++    const f = o.f.loop_lora_r16_b_bf16 orelse return error.Unsupported;
++    if (rows == 0 or cols == 0) return;
++    if (rows > 64) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(mid);
++    a.add(b);
++    a.add(src_add);
++    a.add(dst);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(cols)));
++    a.add(@as(c_int, @intCast(dst_stride)));
++    a.add(@as(c_int, @intCast(src_stride)));
++    try o.go(f, .{ (cols + 127) / 128, 1, 1 }, 128, 0, null, &a);
++}
++
++pub fn loopLoraR16BF32(o: Ops, mid: u64, b: u64, src_add: u64, dst: u64, rows: usize, cols: usize, dst_stride: usize, src_stride: usize) !void {
++    const f = o.f.loop_lora_r16_b_f32 orelse return error.Unsupported;
++    if (rows == 0 or cols == 0) return;
++    if (rows > 64) return error.Shape;
++    var a: cuda.Args = .{};
++    a.add(mid);
++    a.add(b);
++    a.add(src_add);
++    a.add(dst);
++    a.add(@as(c_int, @intCast(rows)));
++    a.add(@as(c_int, @intCast(cols)));
++    a.add(@as(c_int, @intCast(dst_stride)));
++    a.add(@as(c_int, @intCast(src_stride)));
++    try o.go(f, .{ (cols + 127) / 128, 1, 1 }, 128, 0, null, &a);
++}
+diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
+index 1c5a76cf..c0763e58 100644
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -99,6 +99,8 @@ pub const Functions = struct {
+     loop_add_bf16: ?cuda.Function = null,
+     loop_add_bf16_to_f32: ?cuda.Function = null,
+     loop_f32_to_bf16: ?cuda.Function = null,
++    loop_lora_r16_b_bf16: ?cuda.Function = null,
++    loop_lora_r16_b_f32: ?cuda.Function = null,
+     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
+     /// 0114a (TF_DSV41_ENGRAM_WKV_FP8): resolved post-catalog from m_rg (`router_gemv.cu` / `engram_fp8.cuh`)
+     engram_fp8: ?EngramFp8 = null,
+@@ -206,6 +208,8 @@ pub const Functions = struct {
+         f.loop_add_bf16 = m_glue.function("dsv41_loop_add_bf16") catch null;
+         f.loop_add_bf16_to_f32 = m_glue.function("dsv41_loop_add_bf16_to_f32") catch null;
+         f.loop_f32_to_bf16 = m_glue.function("dsv41_loop_f32_to_bf16") catch null;
++        f.loop_lora_r16_b_bf16 = m_glue.function("dsv41_loop_lora_r16_b_bf16") catch null;
++        f.loop_lora_r16_b_f32 = m_glue.function("dsv41_loop_lora_r16_b_f32") catch null;
+         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
+         f.engram_fp8 = null;
+@@ -989,6 +993,8 @@ pub const Ops = struct {
+     pub const loopAddBf16 = glue_ops.loopAddBf16;
+     pub const loopAddBf16ToF32 = glue_ops.loopAddBf16ToF32;
+     pub const loopF32ToBf16 = glue_ops.loopF32ToBf16;
++    pub const loopLoraR16BBf16 = glue_ops.loopLoraR16BBf16;
++    pub const loopLoraR16BF32 = glue_ops.loopLoraR16BF32;
+     pub const dsCompactFinal = glue_ops.dsCompactFinal;
+ 
+     /// tfl2pf launch_segments: (address, bytes) table prefetched to L2 (bulk: cp.async.bulk.prefetch).
+diff --git a/zig/src/families/deepseek_v41/loop_runtime.zig b/zig/src/families/deepseek_v41/loop_runtime.zig
+index a6b8ed6d..fc74d0ee 100644
+--- a/zig/src/families/deepseek_v41/loop_runtime.zig
++++ b/zig/src/families/deepseek_v41/loop_runtime.zig
+@@ -462,9 +462,81 @@ pub const Runtime = struct {
+             }
+             const y_out = y_ptr + row0 * y_stride * y_elem;
+             try pb.runBf16RowMajor(r.stream, x_in, pair.a, rt.ws_mid_bf16, m, lr, in_k, x_rs, lr, .bf16, 1.0, 0.0);
++            if (lr == 16 and m <= 64) {
++                if (y_is_f32) {
++                    if (k_ops.f.loop_lora_r16_b_f32 != null) {
++                        try k_ops.loopLoraR16BF32(rt.ws_mid_bf16, pair.b, 0, y_out, m, out_n, y_stride, 0);
++                        continue;
++                    }
++                } else {
++                    if (k_ops.f.loop_lora_r16_b_bf16 != null) {
++                        try k_ops.loopLoraR16BBf16(rt.ws_mid_bf16, pair.b, 0, y_out, m, out_n, y_stride, 0);
++                        continue;
++                    }
++                }
++            }
+             try pb.runBf16RowMajor(r.stream, rt.ws_mid_bf16, pair.b, y_out, m, out_n, lr, lr, y_stride, if (y_is_f32) .f32 else .bf16, 1.0, 1.0);
+         }
+     }
++
++    /// Fused LoRA delta + residual add: dst += src_add + (X @ A) @ B_scaled.
++    /// Used by unfused decode shared_w2 to eliminate the intermediate sh_y write/read round-trip and separate add launch.
++    pub fn applyLoraAdd(
++        rt: *const Runtime,
++        r: *run.Runner,
++        layer: u32,
++        proj: names.Proj,
++        group: u32,
++        x_ptr: u64,
++        x_stride: usize,
++        x_is_f32: bool,
++        src_add_ptr: u64,
++        src_add_stride: usize,
++        dst_ptr: u64,
++        dst_stride: usize,
++        dst_is_f32: bool,
++        n: usize,
++        cols: usize,
++    ) !void {
++        if (n == 0 or cols == 0) return;
++        const k_ops = r.kernels.others(r.stream);
++        const has_lora = !rt.cfg.zero and layer < rt.layers.len and rt.layers[layer].present;
++        if (has_lora) {
++            const ll = &rt.layers[layer];
++            const pair: PairDev = switch (proj) {
++                .wq_a => ll.wq_a,
++                .wq_b => ll.wq_b,
++                .wkv => ll.wkv,
++                .wo_a => if (group < max_woa_groups) ll.wo_a[group] else return error.BadGlue,
++                .wo_b => ll.wo_b,
++                .shared_w1 => ll.shared_w1,
++                .shared_w2 => ll.shared_w2,
++                .shared_w3 => ll.shared_w3,
++                else => return error.BadGlue,
++            };
++            const lr: usize = rt.lora_rank;
++            if (pair.a != 0 and pair.b != 0 and lr == 16 and n <= 64 and !x_is_f32 and pair.n == cols) {
++                const fused_ready = if (dst_is_f32) k_ops.f.loop_lora_r16_b_f32 != null else k_ops.f.loop_lora_r16_b_bf16 != null;
++                if (fused_ready) {
++                    try rt.blas.runBf16RowMajor(r.stream, x_ptr, pair.a, rt.ws_mid_bf16, n, lr, pair.k, x_stride, lr, .bf16, 1.0, 0.0);
++                    if (dst_is_f32) {
++                        try k_ops.loopLoraR16BF32(rt.ws_mid_bf16, pair.b, src_add_ptr, dst_ptr, n, cols, dst_stride, src_add_stride);
++                    } else {
++                        try k_ops.loopLoraR16BBf16(rt.ws_mid_bf16, pair.b, src_add_ptr, dst_ptr, n, cols, dst_stride, src_add_stride);
++                    }
++                    return;
++                }
++            }
++            if (pair.a != 0 and pair.b != 0) {
++                try rt.applyLora(r, layer, proj, group, x_ptr, x_stride, x_is_f32, src_add_ptr, src_add_stride, false, n);
++            }
++        }
++        if (dst_is_f32) {
++            try k_ops.loopAddBf16ToF32(dst_ptr, src_add_ptr, n * cols);
++        } else {
++            try k_ops.loopAddBf16(dst_ptr, src_add_ptr, n * cols);
++        }
++    }
+ };
+ 
+ fn align256(n: usize) usize {
+-- 
+2.43.0
+
