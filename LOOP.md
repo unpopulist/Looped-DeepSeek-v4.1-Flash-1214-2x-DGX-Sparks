@@ -20,9 +20,15 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 
 ---
 
-## Verified Benchmarks (2× DGX Sparks, `EXL3 2.9bpw 1214-DERISKED`, `v1` `v41-1214-step000060`)
+## Architecture Overview
 
-| Benchmark | Stock `1214-DERISKED` (`T=1`) | Pre-Patch `v1` (`0900`–`0901`, `T=3`) | **Patched `v1` (`0900`–`0904`, `effort_think`)** | Delta vs Stock |
+![Looped DeepSeek-V4.1-Flash-1214 Architecture](./assets/looplora-architecture.jpg)
+
+---
+
+## Verified Benchmarks (2× DGX Sparks, `EXL3 2.9bpw 1214-DERISKED`)
+
+| Benchmark | Stock `1214-DERISKED` (`T=1`) | Pre-Patch `v1` (`0900`–`0901`, `T=3`) | **Patched (`0900`–`0905`, `effort_think`)** | Delta vs Stock |
 |---|---:|---:|---:|---|
 | **`LiveCodeBench v6 lcb53 @ 64K`** | *(FP8 Stock `lcb53`: `49/53` `92.5%`)* | — | **`50/53` (`94.34%`)** *(both `v1` & `v2-dpo-25`)* | **Beats unlooped FP8 (`+1.89 pp`, `14/14` LeetCode)** |
 | **`LiveCodeBench v6 all33 @ 64K`** | *(FP8 Stock `lcb53`: `92.5%`)* | — | **`32/33` (`97.0%`, `0` wrong, `1` cap hit)** | **`24/25` (`96%`) Hard, `9/9` LeetCode** |
@@ -90,10 +96,10 @@ To persist these defaults across restarts, add `POOL_TOKENS=2097152`, `VISION_ON
 - **[@jasontitus](https://github.com/jasontitus) (`sliderforthewin`)** — Creator of the Looped DeepSeek-V4.1-Flash recurrent-depth LoRA method, `v4.1` two-stage grafting recipe (frozen `L38–39` readout), [`jasontitus/mlx-stq-trainer`](https://github.com/jasontitus/mlx-stq-trainer), [`jasontitus/dsv41-loop-eval`](https://github.com/jasontitus/dsv41-loop-eval), and the [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) release.
 - **[@0xmagnus](https://huggingface.co/0xMagnus)** — `<think>`-only phase-gating and `wo_a`-free 7-site `r=24` adapter layout lineage ([`0xMagnus/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/0xMagnus/Looped-DeepSeek-V4.1-Flash-1214)).
 - **[@Blackwellboy](https://github.com/Blackwellboy)** — Inspiration for per-tier routed MoE `EXPERT_TOPP` tuning knobs ([`dsv41-1214-oceans12-be`](https://github.com/Blackwellboy/dsv41-1214-oceans12-be)).
-- **[@Mikehutu](https://github.com/Mikehutu)** — Creator of the native Zig/CUDA `TensorFold` recurrent-depth loop port for 2× DGX Sparks ([`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks)), adapted here for `1214` + `v1.5.1`.
+- **[@WujiangSH](https://github.com/WujiangSH) & [@Mikehutu](https://github.com/Mikehutu)** — Creator of the native Zig/CUDA `TensorFold` recurrent-depth loop port and fused rank-16 LoRA B-projection + residual-add kernel inspiration for 2× DGX Sparks ([`Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks`](https://github.com/Mikehutu/Looped-DeepSeek-v4.1-Flash-2x-DGX-Sparks)), adapted here for `1214` + `v1.6.1+0136`.
 - **LoopCD Authors** — Hidden-state contrastive decoding across recurrent passes ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)).
 - **DeepSeek** — Base model [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214).
 - **Ash Hart ([`ashhart/TensorFold`](https://github.com/ashhart/TensorFold))** — Native Zig + CUDA EXL3 inference engine.
-- **MiaAI-Lab ([`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks))** — Upstream `v1.5.1` 2× DGX Spark serving stack, `DERISKED-EXL3-v3-2.9bpw` quantization, and all contributors in [`CREDITS.md`](./CREDITS.md).
+- **MiaAI-Lab ([`MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks))** — Upstream `v1.6.1+0136` 2× DGX Spark serving stack, `DERISKED-EXL3-v3-2.9bpw` quantization, and all contributors in [`CREDITS.md`](./CREDITS.md).
 - **Trainer & Format Lineage** — [`UnstableLlama/exl3-qlora`](https://github.com/UnstableLlama/exl3-qlora), **Turboderp** ([`ExLlamaV3`](https://github.com/turboderp-org/exllamav3)), and [`beamivalice/sushi`](https://github.com/beamivalice/sushi) (`PR #280`).
 - **Christopher Owen ([`christopherowen/spark-ds41f`](https://github.com/christopherowen/spark-ds41f))** — `tool_gate.py` 20-case strict tool-calling verification suite.
