@@ -1,0 +1,99 @@
+From 50e4a1b68c194a198a546a92e0688ea1734e273f Mon Sep 17 00:00:00 2001
+From: unpopulist <321953342+unpopulist@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:18:00 -0600
+Subject: [PATCH 902/904] dsv41: register loop CUDA kernel contracts and
+ settleOpenForks guard (0902, reconciled with upstream 0134-0135)
+
+---
+ zig/src/core/contract/dsv41_pending_2.zig     |  7 ++++++
+ .../deepseek_v41/catalog_geometry.zig         |  3 +++
+ zig/src/families/deepseek_v41/run.zig         | 22 +++++++++++++++++++
+ 3 files changed, 32 insertions(+)
+
+diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
+index 25477c5a..2e2013fc 100644
+--- a/zig/src/core/contract/dsv41_pending_2.zig
++++ b/zig/src/core/contract/dsv41_pending_2.zig
+@@ -367,4 +367,11 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_0", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_0", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_1", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_1", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+     .{ .launch = .{ .name = "exl3_candidate tf_exl3_prompt_2", .image = "exl3_candidate", .symbol = "tf_exl3_prompt_2", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_entry_prep", .image = "dsv41_glue", .symbol = "dsv41_loop_entry_prep", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_entry_apply", .image = "dsv41_glue", .symbol = "dsv41_loop_entry_apply", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_cd_hidden", .image = "dsv41_glue", .symbol = "dsv41_loop_cd_hidden", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_swiglu_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_swiglu_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_add_bf16_to_f32", .image = "dsv41_glue", .symbol = "dsv41_loop_add_bf16_to_f32", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
++    .{ .launch = .{ .name = "dsv41_glue dsv41_loop_f32_to_bf16", .image = "dsv41_glue", .symbol = "dsv41_loop_f32_to_bf16", .threads = 256, .dynamic = 0, .cluster = 1, .opt_in = false, .min_sm = 80 }, .usage = @splat(.{ .regs = 0, .static = 0 }), .geometry_pending = false },
+ };
+diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
+index 14e5d9e8..d2aca7a4 100644
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -62,6 +62,9 @@ pub fn operators(f: dk.ops.Functions) void {
+         "ds_markov_scores_full", "ds_markov_pack_fp8",   "ds_markov_scores_full_fp8",
+         "vision_fill",           "image_keep",           "image_split",
+         "image_merge",           "ds_compact_final",     "iota_vis",
++        "loop_entry_prep",       "loop_entry_apply",     "loop_cd_hidden",
++        "loop_swiglu_bf16",      "loop_add_bf16",        "loop_add_bf16_to_f32",
++        "loop_f32_to_bf16",
+     }) |name| if (@field(f, name)) |fun| {
+         note(fun, 256, 0, 1);
+     };
+diff --git a/zig/src/families/deepseek_v41/run.zig b/zig/src/families/deepseek_v41/run.zig
+index 7a83097e..3332ab76 100644
+--- a/zig/src/families/deepseek_v41/run.zig
++++ b/zig/src/families/deepseek_v41/run.zig
+@@ -320,6 +320,24 @@ pub const Runner = struct {
+         if (r.dfr) |d| d.open = false;
+     }
+ 
++    pub fn clearOpenForks(r: *Runner) void {
++        r.dropForks();
++    }
++
++    fn hasOpenFork(r: *const Runner) bool {
++        return (r.l2pf != null and r.l2pf.?.open) or (r.br != null and r.br.?.open) or (r.dfr != null and r.dfr.?.open);
++    }
++
++    /// Joins any stray side-stream fork when eager, or clears uncaptured stale fork flags if already inside stream capture.
++    fn settleOpenForks(r: *Runner) !void {
++        if (!r.hasOpenFork()) return;
++        if (try cuda.graph.captureStatus(r.stream) == .none) {
++            try r.join();
++        } else {
++            r.dropForks();
++        }
++    }
++
+     fn issueOn(r: *Runner, stream: cuda.Stream, c: *const calls.Call, scratch_buf: ?cuda.DeviceBuffer) !void {
+         if (c.glue) {
+             const g = r.glue orelse return error.NoGlue;
+@@ -346,6 +364,7 @@ pub const Runner = struct {
+     pub fn window(r: *Runner, cs: []const calls.Call) !void {
+         try r.guard(cs);
+         if ((try syncEach())) return r.windowChecked(cs);
++        try r.settleOpenForks();
+         errdefer r.dropForks(); // a failed window (or capture) leaves no fork for the next one to join
+         const mark = r.markAt(cs);
+         for (cs, 0..) |*c, i| {
+@@ -383,6 +402,8 @@ pub const Runner = struct {
+     }
+ 
+     fn windowChecked(r: *Runner, cs: []const calls.Call) !void {
++        try r.settleOpenForks();
++        errdefer r.dropForks();
+         const mark = r.markAt(cs);
+         for (cs, 0..) |*c, i| {
+             r.issue(c) catch |e| {
+@@ -403,6 +424,7 @@ pub const Runner = struct {
+         const p = r.prof orelse return r.window(cs);
+         try r.guard(cs);
+         if ((try syncEach())) return r.windowChecked(cs);
++        try r.settleOpenForks();
+         p.begin();
+         errdefer r.dropForks();
+         const mark = r.markAt(cs);
+-- 
+2.43.0
+

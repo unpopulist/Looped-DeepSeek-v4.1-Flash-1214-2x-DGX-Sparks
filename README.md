@@ -1,17 +1,44 @@
-<h1 align="center">DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
+<h1 align="center">Looped DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks</h1>
 
 <p align="center">
-  <img src=".github/hero.webp" alt="DeepSeek-V4.1-Flash-1214 EXL3 on 2x DGX Sparks" width="100%" />
+  <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
-<p align="center">
-  <sub>by <a href="https://x.com/MiaAI_lab">Mia's AI Lab</a></sub>
-  <br><br>
-  <a href="https://github.com/sponsors/MiaAI-Lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Sponsor%20me%20on%20GitHub-181717?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor me on GitHub" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-  <a href="https://x.com/MiaAI_lab" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:0 8px;vertical-align:middle;"><img src="https://img.shields.io/badge/Follow%20me%20on%20X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow Mia on X" height="28" style="height:28px;width:auto;vertical-align:middle;border:0;" /></a>
-</p>
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, rebased on [MiaAI-Lab `v1.6.1` + `0136`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`–`0904`) on top of Mia's `0001`–`0136` stack (including `v1.6.1` CUDA graph capture resilience `0134`–`0135`, bit-exact `C=1` decode turbo `0131`, CUDA `_fuse_dec`/`rot_in` `0132`, and DSML/tool fixes `0123`/`0124`/`0133`/`0136`) — hitting **`94.34%` (`50/53`) exact `LiveCodeBench v6 lcb53 @ 64K`** (beating unlooped full-weight FP8 `49/53 = 92.45%`), **`94.7%` (`18/19`) `Agentic19 @ 64K`** (vs unlooped FP8 `15/19 = 78.9%`), **`84.17%` (`101/120`, `0` truncations) `SixCat v2 @ max`** (`90%` Know / `100%` Math / `100%` Inst / `100%` Code / `80%` Tools), and **`20/20` `tool_gate.py` in `28.4s`** with `1M` context. See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits.
 
-Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0135`).
+## Verified Benchmarks — `2.9bpw` + LoopLoRA vs Unlooped Full-Weight FP8
+
+Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE, `0900`–`0904`, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_CD_OMEGA=0.15`, `LOOP_GUARD=1`, `GRAPHS_MAX=36`, `1M` context, `4` slots):
+
+| Benchmark | Unlooped Full-Weight FP8 `1214` | `2.9bpw` + **`v1` (`step000060`)** | `2.9bpw` + **`v2` (`dpo-step000025`)** | Notes |
+|---|---:|---:|---:|---|
+| **`LiveCodeBench v6 lcb53 @ 64K`** | `49/53` (`92.45%`) *(Looped FP8: `51/53`)* | **`50/53` (`94.34%`)** | **`50/53` (`94.34%`)** | **Both beat unlooped FP8 (`+1.89 pp`, `14/14` LeetCode, `1` cap hit)** |
+| **`LiveCodeBench v6 all33 @ 64K`** | *(Stock `2.9bpw` @ 32K: `29/33`)* | **`32/33` (`97.0%`, `0` wrong)** | **`32/33` (`97.0%`, `0` wrong)** | `24/25` (`96%`) Hard, `0` wrong answers |
+| **`Agentic19 @ 64K` (`high` / `T=2`)** | `15/19` (`78.9%`) *(Looped FP8: `19/19`)* | **`18/19` (`94.7%`, `19/19` pub)** | **`17/19` (`89.5%`, `19/19` pub)** | **Both beat unlooped FP8 (`+15.8` / `+10.5 pp`)** |
+| **`SixCat v2 @ 64K, effort=max` (`T=3`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | `99/120` (`82.50%`) | **`101/120` (`84.17%`, `0` trunc)** | **`v2`: `90%` Know / `100%` Math / `100%` Inst / `100%` Code / `80%` Tools** |
+| **`SixCat v2 @ 64K, effort=high` (`T=2`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | `96/120` (`80.00%`) | **`98/120` (`81.67%`)** | Exact OpenRouter `policy_fingerprint = c1486cec274a` |
+| **`tool_gate.py` (20 strict cases)** | *(Stock `2.9bpw`: `20/20`, `30.1s`)* | **`20/20` (`28.4s`)** | **`20/20` (`33.5s`)** | `0` derailments |
+| **Zero-Identity Parity (`T=3 == T=1`)** | Reference | **PASS** | **PASS** | Bit-exact greedy parity verified |
+
+### Quickstart (LoopLoRA + MiaAI-Lab `v1.6.1+0136` Runtime)
+
+```bash
+git clone -b loop https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
+cd Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks
+mkdir -p ./adapters
+curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-step000060.tar.gz \
+  | tar -xzf - -C ./adapters
+
+./scripts/prepare.sh
+POOL_TOKENS=1048576 \
+LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
+LOOP_PASSES=3 LOOP_MODE=effort_think LOOP_HIGH=2 LOOP_CD_OMEGA=0.15 LOOP_CD_T2_OMEGA=0.0 LOOP_GUARD=1 \
+./start.sh
+```
+
+---
+
+Serve **DeepSeek-V4.1-Flash** (`EXL3 1.7.1`, `mul1` codebook, `2.92 bpw`) on two NVIDIA DGX Sparks (GB10 `sm_121`, 128 GB unified memory each, linked via dual-rail 200 GbE ConnectX-7 RoCEv2) through an OpenAI-compatible API, using upstream [TensorFold](https://github.com/ashhart/TensorFold) (`dsv41-serve`) with GB10/TP2 optimization patches (`zig/patches-upstream/0001`–`0136` + `0900`–`0904`).
 
 - **API:** OpenAI-compatible & Anthropic Messages at `http://<head>:8888/v1` (thinking on/off, tool calling, OpenAI `prediction` copy-drafting, 1214 `tokenize_prompt` control-token boundaries, **vision up to 50 images + video (`video_url`)**, DSpark speculative decoding).
 - **Engine:** Upstream [ashhart/TensorFold](https://github.com/ashhart/TensorFold) (`83b5b7f1`, Zig 0.17.0, `sm_121`) + 134 CUDA/Zig patches (`zig/patches-upstream/0001`–`0135`), TP=2 (one rank per Spark) + GPU vision/video sidecar (`dsv41-vision` on rank 0).
