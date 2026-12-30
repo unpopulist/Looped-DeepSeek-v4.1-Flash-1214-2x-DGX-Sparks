@@ -30,9 +30,9 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 
 | Benchmark | Stock `1214-DERISKED` (`T=1`) | Pre-Patch `v1` (`0900`–`0901`, `T=3`) | **Patched (`0900`–`0905`, `effort_think`)** | Delta vs Stock |
 |---|---:|---:|---:|---|
-| **`LiveCodeBench v6 lcb53 @ 64K`** | *(FP8 Stock `lcb53`: `49/53` `92.5%`)* | — | **`50/53` (`94.34%`)** *(both `v1` & `v2-dpo-25`)* | **Beats unlooped FP8 (`+1.89 pp`, `14/14` LeetCode)** |
+| **`LiveCodeBench v6 lcb53 @ 64K`** | *(FP8 Stock `lcb53`: `49/53` `92.5%`)* | — | **`50/53` (`94.34%`)** | **Beats unlooped FP8 (`+1.89 pp`, `14/14` LeetCode)** |
 | **`LiveCodeBench v6 all33 @ 64K`** | *(FP8 Stock `lcb53`: `92.5%`)* | — | **`32/33` (`97.0%`, `0` wrong, `1` cap hit)** | **`24/25` (`96%`) Hard, `9/9` LeetCode** |
-| **`SixCat v2 @ 64K, effort=max` (`T=3`)** | *(OpenRouter FP8/FP4: `103/120` `85.83%`)* | — | `99/120` (`82.50%`) `v1` / **`101/120` (`84.17%`) `v2-dpo-25`** | **`v2`: `90%` Know / `100%` Math / `100%` Inst / `100%` Code / `80%` Tools** |
+| **`SixCat challenge-v2 @ 64K, max` (`T=3`)** | *(OpenRouter FP8/FP4: `103/120` `85.83%`)* | — | **`99/120` (`82.50%`)** | **`100%` Math / `100%` Inst / `85%` Tools (`+15 pp` vs OpenRouter)** |
 | **`LiveCodeBench v6 all33 @ 32K` (`high`)** | `29/33` (`87.9%`) | **`30/33` (`90.9%`)** | **`30/33` (`90.9%`)** | **`+3.0%` (`+4.0%` Hard, `-6.0%` median tok)** |
 | **`Agentic19` @ 64K (`high` / `T=2`)** | *(FP8 Stock: `15/19` `78.9%`)* | — | **`18/19` (`94.7%`, `19/19` public pass)** | **`+15.8 pp` over FP8 Stock** |
 | **`Agentic19` @ 8K cap (`high` / `T=2`)** | `12/19` (`63.2%`) | `11/19` (`57.9%`, `79.4 tok/s`) | **`13/19` (`68.4%`, `110.6 tok/s`)** | **`+5.2 pp` vs Stock (`+39%` faster vs pre-patch)** |
@@ -65,10 +65,9 @@ Native **recurrent-depth LoRA (`sushi-dsv41-loop-v1`)** runtime (`zig/patches-up
 git clone -b loop https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
 cd Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks
 
-# 2. Download and unpack the recommended v41-1214-v2-dpo-step000025 adapter (~112 MiB)
-#    (or v41-1214-step000060.tar.gz for v1)
+# 2. Download and unpack the primary v41-1214-step000060 adapter (~111 MiB)
 mkdir -p ./adapters
-curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-v2-dpo-step000025.tar.gz \
+curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-step000060.tar.gz \
   | tar -xzf - -C ./adapters
 
 # 3. Configure scripts/local.sh (copy from scripts/local.sh.example) and build once
@@ -77,7 +76,7 @@ curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/mai
 # 4. Launch with tiered <think>-only looping (T=2 on high, T=3+LoopCD on xhigh/max, stock T=1 otherwise & after </think>)
 POOL_TOKENS=2097152 \
 VISION_ON_WORKER=auto \
-LOOP_DIR="$(pwd)/adapters/v41-1214-v2-dpo-step000025" \
+LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
 LOOP_PASSES=3 \
 LOOP_MODE=effort_think \
 LOOP_HIGH=2 \

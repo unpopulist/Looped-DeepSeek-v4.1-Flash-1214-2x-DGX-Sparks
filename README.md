@@ -4,38 +4,38 @@
   <img src="assets/looped-ds41-banner.jpg" alt="Looped DeepSeek-V4.1-Flash-1214 on 2x DGX Sparks" width="100%" />
 </p>
 
-> **Recurrent-Depth LoopLoRA Edition (`loop` branch, rebased on [MiaAI-Lab `v1.6.1` + `0136`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`–`0905`, including fused rank-16 LoRA B-projection & `shared_w2` residual-add kernels) on top of Mia's `0001`–`0136` stack (including `v1.6.1` CUDA graph capture resilience `0134`–`0135`, bit-exact `C=1` decode turbo `0131`, CUDA `_fuse_dec`/`rot_in` `0132`, and DSML/tool fixes `0123`/`0124`/`0133`/`0136`) — hitting **`94.34%` (`50/53`) exact `LiveCodeBench v6 lcb53 @ 64K`** (beating unlooped full-weight FP8 `49/53 = 92.45%`), **`94.7%` (`18/19`) `Agentic19 @ 64K`** (vs unlooped FP8 `15/19 = 78.9%`), **`84.17%` (`101/120`, `0` truncations) `SixCat v2 @ max`** (`90%` Know / `100%` Math / `100%` Inst / `100%` Code / `80%` Tools), **`97.6 / 61.9 / 52.6 tok/s`** single-stream (`low`/`high`/`max`), and **`20/20` `tool_gate.py`** with `1M` context. See **[`LOOP.md`](./LOOP.md)** for full benchmarks, quickstart, and credits.
+> **Recurrent-Depth LoopLoRA Edition (`loop` branch, rebased on [MiaAI-Lab `v1.6.1` + `0136`](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks)):** Adds native Zig/CUDA recurrent-depth looping (`0900`–`0905`, including fused rank-16 LoRA B-projection & `shared_w2` residual-add kernels) on top of Mia's `0001`–`0136` stack (including `v1.6.1` CUDA graph capture resilience `0134`–`0135`, bit-exact `C=1` decode turbo `0131`, CUDA `_fuse_dec`/`rot_in` `0132`, and DSML/tool fixes `0123`/`0124`/`0133`/`0136`) — paired with our public **`v1` (`v41-1214-step000060`)** LoopLoRA weights hitting **`94.34%` (`50/53`) exact `LiveCodeBench v6 lcb53 @ 64K`** (beating unlooped full-weight FP8 `49/53 = 92.45%`), **`94.7%` (`18/19`) `Agentic19 @ 64K`** (vs unlooped FP8 `15/19 = 78.9%`), **`82.50%` (`99/120`) `SixCat challenge-v2 @ max`** (`100%` Math / `100%` Inst / `85%` Tools), **`97.6 / 61.9 / 52.6 tok/s`** single-stream (`low`/`high`/`max`), and **`20/20` `tool_gate.py` in `28.4s`** with `1M` context (`2M` shared KV pool). See **[`LOOP.md`](./LOOP.md)** for full benchmarks, architecture, quickstart, and credits.
 
-## Verified Benchmarks — `2.9bpw` + LoopLoRA vs Unlooped Full-Weight FP8
+## Verified Benchmarks — `2.9bpw` + `v1` LoopLoRA vs Unlooped Full-Weight FP8
 
-Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE, `0900`–`0904`, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_CD_OMEGA=0.15`, `LOOP_GUARD=1`, `GRAPHS_MAX=36`, `1M` context, `4` slots):
+Measured on **2× NVIDIA DGX Sparks** (`EXL3 2.9bpw 1214-DERISKED`, dual-rail 200 GbE RoCE, `0900`–`0905`, `LOOP_MODE=effort_think`, `LOOP_HIGH=2`, `LOOP_CD_OMEGA=0.15`, `LOOP_GUARD=1`, `GRAPHS_MAX=36`, `1M` context, `4` slots):
 
-| Benchmark | Unlooped Full-Weight FP8 `1214` | `2.9bpw` + **`v1` (`step000060`)** | `2.9bpw` + **`v2` (`dpo-step000025`)** | Notes |
+| Benchmark | Unlooped Full-Weight FP8 `1214` | `2.9bpw` Stock (`T=1`) | **`2.9bpw` + `v1` (`v41-1214-step000060`)** | Notes |
 |---|---:|---:|---:|---|
-| **`LiveCodeBench v6 lcb53 @ 64K`** | `49/53` (`92.45%`) *(Looped FP8: `51/53`)* | **`50/53` (`94.34%`)** | **`50/53` (`94.34%`)** | **Both beat unlooped FP8 (`+1.89 pp`, `14/14` LeetCode, `1` cap hit)** |
-| **`LiveCodeBench v6 all33 @ 64K`** | *(Stock `2.9bpw` @ 32K: `29/33`)* | **`32/33` (`97.0%`, `0` wrong)** | **`32/33` (`97.0%`, `0` wrong)** | `24/25` (`96%`) Hard, `0` wrong answers |
-| **`Agentic19 @ 64K` (`high` / `T=2`)** | `15/19` (`78.9%`) *(Looped FP8: `19/19`)* | **`18/19` (`94.7%`, `19/19` pub)** | **`17/19` (`89.5%`, `19/19` pub)** | **Both beat unlooped FP8 (`+15.8` / `+10.5 pp`)** |
-| **`SixCat v2 @ 64K, effort=max` (`T=3`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | `99/120` (`82.50%`) | **`101/120` (`84.17%`, `0` trunc)** | **`v2`: `90%` Know / `100%` Math / `100%` Inst / `100%` Code / `80%` Tools** |
-| **`SixCat v2 @ 64K, effort=high` (`T=2`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | `96/120` (`80.00%`) | **`98/120` (`81.67%`)** | Exact OpenRouter `policy_fingerprint = c1486cec274a` |
-| **`tool_gate.py` (20 strict cases)** | *(Stock `2.9bpw`: `20/20`, `30.1s`)* | **`20/20` (`28.4s`)** | **`20/20` (`33.5s`)** | `0` derailments |
-| **Zero-Identity Parity (`T=3 == T=1`)** | Reference | **PASS** | **PASS** | Bit-exact greedy parity verified |
+| **`LiveCodeBench v6 lcb53 @ 64K`** | `49/53` (`92.45%`) *(Looped FP8: `51/53`)* | — | **`50/53` (`94.34%`)** | **Beats unlooped FP8 (`+1.89 pp`, `14/14` LeetCode, `1` cap hit)** |
+| **`LiveCodeBench v6 all33 @ 64K`** | — | `29/33` (`87.9%`, 32K) | **`32/33` (`97.0%`, `0` wrong)** | `24/25` (`96%`) Hard, `0` wrong answers (`30/33` at 32K) |
+| **`Agentic19 @ 64K` (`high` / `T=2`)** | `15/19` (`78.9%`) *(Looped FP8: `19/19`)* | `12/19` (`63.2%`, 8K) | **`18/19` (`94.7%`, `19/19` pub)** | **Beats unlooped FP8 (`+15.8 pp`); `13/19` at 8K** |
+| **`SixCat challenge-v2 @ 64K, max` (`T=3`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | — | **`99/120` (`82.50%`)** | `100%` Math / `100%` Inst / `85%` Tools (`+15 pp` vs OpenRouter) / `80%` Know |
+| **`SixCat challenge-v2 @ 64K, high` (`T=2`)** | `103/120` (`85.83%`) *(OpenRouter `high`)* | — | **`96/120` (`80.00%`)** | Exact OpenRouter `policy_fingerprint = c1486cec274a` (`100%` Math & Code, `80%` Tools) |
+| **`tool_gate.py` (20 strict cases)** | — | `20/20` (`30.1s`) | **`20/20` (`28.4s`)** | `0` derailments, `0` graph drops |
+| **Zero-Identity Parity (`T=3 == T=1`)** | Reference | Reference | **PASS** | Bit-exact greedy parity verified |
 
-### Quickstart (LoopLoRA `v2-dpo-step000025` + MiaAI-Lab `v1.6.1+0136` Runtime)
+### Quickstart (LoopLoRA `v1` + MiaAI-Lab `v1.6.1+0136` Runtime)
 
 ```bash
 git clone -b loop https://github.com/unpopulist/Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks.git
 cd Looped-DeepSeek-v4.1-Flash-1214-2x-DGX-Sparks
 mkdir -p ./adapters
-curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-v2-dpo-step000025.tar.gz \
+curl -fL https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA/resolve/main/v41-1214-step000060.tar.gz \
   | tar -xzf - -C ./adapters
 
 ./scripts/prepare.sh
 POOL_TOKENS=2097152 VISION_ON_WORKER=auto \
-LOOP_DIR="$(pwd)/adapters/v41-1214-v2-dpo-step000025" \
+LOOP_DIR="$(pwd)/adapters/v41-1214-step000060" \
 LOOP_PASSES=3 LOOP_MODE=effort_think LOOP_HIGH=2 LOOP_CD_OMEGA=0.15 LOOP_CD_T2_OMEGA=0.0 LOOP_GUARD=1 \
 ./start.sh
 ```
-*(Prefer `v1` `v41-1214-step000060.tar.gz` for `+1` on `Agentic19` / `+5%` on SixCat Tools; both tarballs are hosted in [`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA).)*
+*(Download adapter & logs at [`unpopulist/DS4.1-Flash-1214-LoopLoRA`](https://huggingface.co/unpopulist/DS4.1-Flash-1214-LoopLoRA).)*
 
 ---
 
