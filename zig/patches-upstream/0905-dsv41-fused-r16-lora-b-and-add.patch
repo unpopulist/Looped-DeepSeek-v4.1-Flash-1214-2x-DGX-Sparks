@@ -1,25 +1,8 @@
-From 6412aff49e9b5ce866bbc03fc7f8a14e6b20483a Mon Sep 17 00:00:00 2001
-From: unpopulist <321953342+unpopulist@users.noreply.github.com>
-Date: Wed, 30 Dec 2026 13:35:31 -0600
-Subject: [PATCH] dsv41: fused rank-16 LoRA B-projection and shared_w2
- residual-add kernels (0905)
-
----
- zig/kernels/cuda/deepseek_v41/glue.cu         | 75 +++++++++++++++++++
- zig/src/core/contract/dsv41_pending_2.zig     |  2 +
- zig/src/families/deepseek_v41/block_moe.zig   |  3 +-
- .../deepseek_v41/catalog_geometry.zig         |  2 +
- .../families/deepseek_v41/forward_glue.zig    | 24 ++++++
- .../deepseek_v41/kernels_glue_ops.zig         | 32 ++++++++
- zig/src/families/deepseek_v41/kernels_ops.zig |  6 ++
- .../families/deepseek_v41/loop_runtime.zig    | 72 ++++++++++++++++++
- 8 files changed, 214 insertions(+), 2 deletions(-)
-
 diff --git a/zig/kernels/cuda/deepseek_v41/glue.cu b/zig/kernels/cuda/deepseek_v41/glue.cu
-index ca34a7d5..4bbb58e4 100644
+index 4027ea24..a8d9b2f1 100644
 --- a/zig/kernels/cuda/deepseek_v41/glue.cu
 +++ b/zig/kernels/cuda/deepseek_v41/glue.cu
-@@ -1539,4 +1539,79 @@ dsv41_loop_f32_to_bf16(const float* __restrict__ src, unsigned short* __restrict
+@@ -1753,6 +1753,81 @@ dsv41_loop_f32_to_bf16(const float* __restrict__ src, unsigned short* __restrict
      }
  }
  
@@ -99,6 +82,8 @@ index ca34a7d5..4bbb58e4 100644
 +}
 +
  }  // namespace dsv41_glue
+ 
+ #include "bus_fill.cuh"
 diff --git a/zig/src/core/contract/dsv41_pending_2.zig b/zig/src/core/contract/dsv41_pending_2.zig
 index 2e2013fc..499f0604 100644
 --- a/zig/src/core/contract/dsv41_pending_2.zig
@@ -125,10 +110,10 @@ index aa362935..c657ab31 100644
  
  /// Engram (layers 1 and 14), before the layer's first mHC site: wkv over the hashed rows, gated fusion into streams.
 diff --git a/zig/src/families/deepseek_v41/catalog_geometry.zig b/zig/src/families/deepseek_v41/catalog_geometry.zig
-index d2aca7a4..82c78c7f 100644
+index 4ab44f4d..44a3639c 100644
 --- a/zig/src/families/deepseek_v41/catalog_geometry.zig
 +++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
-@@ -71,6 +71,8 @@ pub fn operators(f: dk.ops.Functions) void {
+@@ -78,6 +78,8 @@ pub fn operators(f: dk.ops.Functions) void {
      if (f.ds_cands_merge) |fun| note(fun, 512, 0, 1);
      if (f.ds_cands_merge_markov) |fun| note(fun, 512, 0, 1);
      if (f.engram_fuse_dec) |fun| note(fun, 128, 0, 1);
@@ -138,10 +123,10 @@ index d2aca7a4..82c78c7f 100644
  fn gm(f: dk.exl3.Gm) void {
      note(f.f, f.threads, f.smem, 1);
 diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
-index 13962ff9..077fe55b 100644
+index a50754bd..fc9eefb7 100644
 --- a/zig/src/families/deepseek_v41/forward_glue.zig
 +++ b/zig/src/families/deepseek_v41/forward_glue.zig
-@@ -208,6 +208,30 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+@@ -294,6 +294,30 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
              const omega: f32 = if (x.len >= 3) @floatCast(x[2].arg.f) else lp.cfg.cd_omega;
              return lp.applyCd(r, try r.tensorAddr(st), try r.tensorAddr(x[1].arg.t), @intCast(st.shape[0]), omega);
          }
@@ -173,10 +158,10 @@ index 13962ff9..077fe55b 100644
              const xt = x[0].arg.t;
              const yt = x[1].arg.t;
 diff --git a/zig/src/families/deepseek_v41/kernels_glue_ops.zig b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
-index d06dbd14..13004952 100644
+index 4ff7daec..e8c16fe4 100644
 --- a/zig/src/families/deepseek_v41/kernels_glue_ops.zig
 +++ b/zig/src/families/deepseek_v41/kernels_glue_ops.zig
-@@ -702,3 +702,35 @@ pub fn loopF32ToBf16(o: Ops, src: u64, dst: u64, count: usize) !void {
+@@ -800,3 +800,35 @@ pub fn loopF32ToBf16(o: Ops, src: u64, dst: u64, count: usize) !void {
      a.add(@as(i64, @intCast(count)));
      try o.go(f, .{ glue.grid(count), 1, 1 }, 256, 0, null, &a);
  }
@@ -213,10 +198,10 @@ index d06dbd14..13004952 100644
 +    try o.go(f, .{ (cols + 127) / 128, 1, 1 }, 128, 0, null, &a);
 +}
 diff --git a/zig/src/families/deepseek_v41/kernels_ops.zig b/zig/src/families/deepseek_v41/kernels_ops.zig
-index 1c5a76cf..c0763e58 100644
+index 3c3b673c..bc544dca 100644
 --- a/zig/src/families/deepseek_v41/kernels_ops.zig
 +++ b/zig/src/families/deepseek_v41/kernels_ops.zig
-@@ -99,6 +99,8 @@ pub const Functions = struct {
+@@ -121,6 +121,8 @@ pub const Functions = struct {
      loop_add_bf16: ?cuda.Function = null,
      loop_add_bf16_to_f32: ?cuda.Function = null,
      loop_f32_to_bf16: ?cuda.Function = null,
@@ -225,7 +210,7 @@ index 1c5a76cf..c0763e58 100644
      pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
      /// 0114a (TF_DSV41_ENGRAM_WKV_FP8): resolved post-catalog from m_rg (`router_gemv.cu` / `engram_fp8.cuh`)
      engram_fp8: ?EngramFp8 = null,
-@@ -206,6 +208,8 @@ pub const Functions = struct {
+@@ -257,6 +259,8 @@ pub const Functions = struct {
          f.loop_add_bf16 = m_glue.function("dsv41_loop_add_bf16") catch null;
          f.loop_add_bf16_to_f32 = m_glue.function("dsv41_loop_add_bf16_to_f32") catch null;
          f.loop_f32_to_bf16 = m_glue.function("dsv41_loop_f32_to_bf16") catch null;
@@ -234,7 +219,7 @@ index 1c5a76cf..c0763e58 100644
          f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
          inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
          f.engram_fp8 = null;
-@@ -989,6 +993,8 @@ pub const Ops = struct {
+@@ -1322,6 +1326,8 @@ pub const Ops = struct {
      pub const loopAddBf16 = glue_ops.loopAddBf16;
      pub const loopAddBf16ToF32 = glue_ops.loopAddBf16ToF32;
      pub const loopF32ToBf16 = glue_ops.loopF32ToBf16;
@@ -329,6 +314,3 @@ index a6b8ed6d..fc74d0ee 100644
  };
  
  fn align256(n: usize) usize {
--- 
-2.43.0
-

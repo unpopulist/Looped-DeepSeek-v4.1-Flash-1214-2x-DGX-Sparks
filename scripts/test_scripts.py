@@ -81,7 +81,10 @@ case "$1" in
       grep -vxF "$last" "$d/containers" > "$d/c.$$.new" || true; mv "$d/c.$$.new" "$d/containers" ;;
   logs) [[ -f "$d/logs.$last" ]] && cat "$d/logs.$last" || echo "a log line" ;;
   image) [[ -e "$SIM/image" ]] || exit 1; echo image-ident ;;
-  run) n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
+  run) if [[ "$*" == *"session_cache_trim /sessions "* ]]; then   # the disk guard's one-off container: run its script here
+         v="$*"; v=${v#* -v }; exec BASH -c "${last//session_cache_trim \/sessions /session_cache_trim ${v%%:/sessions *} }"
+       fi
+       n=""; prev=""; for a in "$@"; do [[ "$prev" != --name ]] || n=$a; prev=$a; done; echo "$n" >> "$d/containers"; echo container-id ;;
   *) exit 0 ;;
 esac
 """
@@ -613,6 +616,66 @@ detect_links() {
         code, out = self.run_script(["start.sh"])
         self.assertEqual(code, 0, out)
         self.assertEqual((self.sim / "events").read_text().splitlines(), ["prepared"])
+
+
+class StartOnRunningPair(ScriptTest):
+    """./start.sh when both ranks already run: success only once the server answers."""
+
+    def running_pair(self, models_answer, env=None):
+        """Both ranks run with a matching marker; `models_answer` is what the fake curl does for /v1/models."""
+        for h in ["head", "w1"]:
+            self.containers(h, NAME)
+        code, out = self.run_script([
+            "-c", 'source scripts/config.sh && source scripts/nodes.sh && mkdir -p "$STATE_DIR" && write_prepared_marker',
+        ], env)
+        self.assertEqual(code, 0, out)
+        (self.tmp / "bin" / "curl").write_text("#!/bin/sh\ncase \"$*\" in *v1/models*) " + models_answer + " ;; esac\n")
+
+    def test_start_on_a_serving_pair_says_already_running(self):
+        self.running_pair("exit 0")
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running on both Sparks", out)
+        self.assertNotIn(" docker run -d ", (self.sim / "docker.log").read_text(), out)
+
+    def test_start_on_a_loading_pair_waits_for_the_server(self):
+        self.running_pair('[ -e "$SIM/loaded" ] && exit 0; : > "$SIM/loaded"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 0, out)
+        self.assertTrue((self.sim / "loaded").exists(), out)
+        self.assertIn("already running on both Sparks", out)
+
+    def test_start_fails_when_the_running_pair_never_answers(self):
+        self.running_pair("exit 22")
+        code, out = self.run_script(["start.sh"], {"WAIT_TIMEOUT": "0"})
+        self.assertEqual(code, 1, out)
+        self.assertIn("did not answer", out)
+        self.assertNotIn("already running on both Sparks", out)
+
+    def test_start_fails_when_a_rank_exits_while_waiting(self):
+        self.running_pair('echo "' + NAME + '" >> "$SIM/hosts/w1/exited"; exit 22')
+        code, out = self.run_script(["start.sh"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("a rank exited", out)
+
+    def test_start_on_a_running_pair_does_not_replace_a_missing_api_key(self):
+        key = self.tmp / "api-key"
+        env = {"API_KEY": "1", "API_KEY_FILE": str(key), "WAIT_TIMEOUT": "0"}
+        self.running_pair("exit 22", env)
+        code, out = self.run_script(["start.sh"], env)
+        self.assertEqual(code, 1, out)
+        self.assertIn("cannot read " + str(key), out)
+        self.assertFalse(key.exists(), out)
+
+    def test_start_on_a_running_pair_sends_the_existing_api_key(self):
+        key = self.tmp / "api-key"
+        key.write_text("sk-tf-test\n")
+        key.chmod(0o600)
+        env = {"API_KEY": "1", "API_KEY_FILE": str(key), "WAIT_TIMEOUT": "0"}
+        self.running_pair('for a; do case "$a" in @*) grep -q "Bearer sk-tf-test" "${a#@}" && exit 0 ;; esac; done; exit 22', env)
+        code, out = self.run_script(["start.sh"], env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("already running on both Sparks", out)
 
 
 class ProgramLimit(ScriptTest):
@@ -1426,9 +1489,10 @@ exit 0
             text=True,
         )
         self.assertIn("MAX=262144", out)
+        self.assertIn("TF_DSV41_L2PF_X_MB=9\n", out)
 
         env2 = dict(os.environ)
-        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0"})
+        env2.update({"ROCE_EXT_VERBS": "0", "ROCE_INLINE": "512", "L2PF_SKIP_IX": "0", "L2PF_X_MB": "16"})
         out2 = subprocess.check_output(
             [
                 BASH,
@@ -1444,6 +1508,7 @@ exit 0
         self.assertIn("TF_TP_ROCE_EXT_VERBS=0", out2)
         self.assertIn("TF_TP_ROCE_INLINE=512", out2)
         self.assertIn("TF_DSV41_L2PF_SKIP_IX=0", out2)
+        self.assertIn("TF_DSV41_L2PF_X_MB=16\n", out2)
 
 
 class VisionStartupFailure(StartRestart):
@@ -1514,6 +1579,8 @@ class ToolGrammarAndSampling(StartRestart):
         code, out = self.run_script(["start.sh"], {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"})
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out)
+        self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=0", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out)
         for flag in ("--temperature", "--top-p", "--top-k", "--min-p"):
             self.assertNotIn(flag, out)
 
@@ -1521,10 +1588,12 @@ class ToolGrammarAndSampling(StartRestart):
         code, out = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1",
             "TEMPERATURE": "0.6", "TOP_P": "0.95", "TOP_K": "20", "MIN_P": "0.05",
         })
         self.assertEqual(code, 0, out)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=1", out)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=1", out)
         self.assertIn("--temperature 0.6", out)
         self.assertIn("--top-p 0.95", out)
         self.assertIn("--top-k 20", out)
@@ -1533,15 +1602,41 @@ class ToolGrammarAndSampling(StartRestart):
         code2, out2 = self.run_script(["start.sh"], {
             "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
             "TENSORFOLD_TOOL_GRAMMAR": "1", "TOOL_GRAMMAR": "0",
+            "TENSORFOLD_TOOL_NAME_ALIAS": "1", "TOOL_NAME_ALIAS": "0",
         })
         self.assertEqual(code2, 0, out2)
         self.assertIn("TENSORFOLD_TOOL_GRAMMAR=0", out2)
+        self.assertIn("TENSORFOLD_TOOL_NAME_ALIAS=0", out2)
+
+    def test_tool_none_grammar_precedence(self):
+        code, out = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TF_DSV41_TOOL_NONE_GRAMMAR": "1",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=1", out)
+
+        code2, out2 = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TF_DSV41_TOOL_NONE_GRAMMAR": "1", "TENSORFOLD_TOOL_NONE_GRAMMAR": "0",
+        })
+        self.assertEqual(code2, 0, out2)
+        self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=0", out2)
+
+        code3, out3 = self.run_script(["start.sh"], {
+            "PREPARE": "0", "DRY_RUN": "1", "VISION": "0",
+            "TENSORFOLD_TOOL_NONE_GRAMMAR": "0", "TOOL_NONE_GRAMMAR": "1",
+        })
+        self.assertEqual(code3, 0, out3)
+        self.assertIn("TENSORFOLD_TOOL_NONE_GRAMMAR=1", out3)
 
     def test_invalid_tool_grammar_or_sampling_stops_nothing(self):
         for h in ["head", "w1"]:
             self.containers(h, NAME)
         for extra, msg in [
             ({"TOOL_GRAMMAR": "2"}, "TOOL_GRAMMAR must be 0 or 1"),
+            ({"TOOL_NONE_GRAMMAR": "2"}, "TOOL_NONE_GRAMMAR must be 0 or 1"),
+            ({"TOOL_NAME_ALIAS": "2"}, "TOOL_NAME_ALIAS must be 0 or 1"),
             ({"TEMPERATURE": "-0.1"}, "TEMPERATURE must be"),
             ({"TEMPERATURE": "abc"}, "TEMPERATURE must be"),
             ({"TOP_P": "0"}, "TOP_P must be"),
@@ -1641,6 +1736,344 @@ class PreparedOnlyKnobs(StartRestart):
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests:/root/.cache/tensorfold/file-digests", out)
         self.assertIn("$HOME/.cache/dsv41-tensorfold/cache-model/file-digests &&", out)
         self.assertTrue((Path(self.env["HOME"]) / ".cache" / "dsv41-tensorfold" / "cache-model" / "file-digests").is_dir())
+
+    def test_session_disk_floor_and_prefill_owe_alone_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": "12.5", "PREFILL_OWE_ALONE": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_SESSION_DISK_FLOOR_GIB=12.5", out)
+        self.assertIn("TF_DSV41_PREFILL_OWE_ALONE=0", out)
+        for bad in ("-1", "abc", "17179869184"):   # the last: past the engine's own limit, which stops it at boot
+            c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_DISK_FLOOR_GIB": bad})
+            self.assertNotEqual(c, 0, o)
+            self.assertIn("SESSION_DISK_FLOOR_GIB must be a", o)
+        c, o = self.run_script(["start.sh"], {"DRY_RUN": "1", "PREFILL_OWE_ALONE": "2"})
+        self.assertNotEqual(c, 0, o)
+        self.assertIn("PREFILL_OWE_ALONE must be 0 or 1", o)
+
+    def test_session_async_env_forwarding_and_validation(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_SESSION_ASYNC", out)   # unset: the engine's own default
+        for value in ("0", "1"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": value})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"TF_DSV41_SESSION_ASYNC={value}"), 2, out)   # both ranks alike
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SESSION_ASYNC": "2"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("SESSION_ASYNC must be 0 or 1", out)
+
+
+class LoopGuardKnobs(StartRestart):
+    def test_default_omits_loop_guard_flags(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("--loop-guard", out)
+
+    def test_loop_guard_and_stop_forward(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--loop-guard", out)
+        self.assertNotIn("--loop-guard-stop", out)
+
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1", "LOOP_GUARD_STOP": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("--loop-guard --loop-guard-stop", out)
+
+    def test_loop_guard_stop_requires_loop_guard_and_validates(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "0", "LOOP_GUARD_STOP": "1"})
+        self.assertNotEqual(code, 0, out)
+        self.assertIn("LOOP_GUARD_STOP=1 requires LOOP_GUARD=1", out)
+
+        for bad in ("2", "yes"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("LOOP_GUARD must be 0 or 1", out)
+
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "LOOP_GUARD": "1", "LOOP_GUARD_STOP": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("LOOP_GUARD_STOP must be 0 or 1", out)
+class SessionCacheDisk(StartRestart):
+    """start.sh keeps the newest session folders on each Spark and deletes older ones, while no rank runs."""
+    GIB = 1048576  # KiB
+    IDS = ["%016x" % i for i in range(1, 6)]  # oldest first
+
+    def setUp(self):
+        super().setUp()
+        self.free(500)
+        df = self.tmp / "bin" / "df"   # each folder in df_gib counts against the fake disk, as real ones do
+        df.write_text(f"""#!{BASH}
+[[ ! -e "$SIM/df_broken" ]] || ! grep -q session_cache_trim "/proc/$PPID/cmdline" || exit 1
+free=$(cat "$SIM/df_gib"); per=$(cat "$SIM/df_folder_gib" 2>/dev/null || echo 0); n=0
+for d in "${{!#}}"/*/; do [[ ! -d "$d" ]] || n=$((n + 1)); done
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "disk 1 1 $(( (free - n * per) * 1048576 )) 1% /"
+""")
+        df.chmod(0o755)
+        self.dirs = {"head": self.home / ".cache/dsv41-tensorfold/sessions-model",
+                     "w1": self.sim / "home/w1/.cache/dsv41-tensorfold/sessions-model"}
+
+    def free(self, gib, folder=0):
+        (self.sim / "df_gib").write_text(str(gib))
+        (self.sim / "df_folder_gib").write_text(str(folder))
+
+    def fill(self, names, rank=None):
+        for i, (host, root) in enumerate(self.dirs.items()):
+            for age, name in enumerate(names):
+                d = root / name / f"rank{i}"
+                d.mkdir(parents=True)
+                (d / "a.kv").write_text("x")
+                for f in (d / "a.kv", d, d.parent):
+                    os.utime(f, (1000 + age, 1000 + age))
+
+    def folders(self, host):
+        return sorted(p.name for p in self.dirs[host].iterdir())
+
+    def start(self, extra=None, mode="restart"):
+        return self.run_script(["start.sh", mode], {"PREPARE": "0", **(extra or {})})
+
+    def test_keeps_the_two_newest_on_both_sparks(self):
+        self.fill(self.IDS)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[-2:], out)
+        self.assertIn(f"Session cache on w1: removed {self.IDS[0]}", out)
+        self.assertEqual(sorted(self.launched()), ["head", "w1"], out)
+
+    def test_nothing_to_do_starts_no_container(self):
+        self.fill(self.IDS[:2])
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS[:2])
+
+    def test_short_disk_deletes_more_but_never_the_newest(self):
+        # 64 + 8 GiB wanted. 200 GiB without folders of 82 each: two leave 36, one leaves 118
+        self.fill(self.IDS[:2])
+        self.free(200, 82)
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[1:2], out)
+        self.assertNotIn("free some disk", out)
+
+    def test_full_disk_warns_and_still_starts(self):
+        self.fill(self.IDS[:2])
+        self.free(90, 30)   # one folder left still leaves only 60 of the 72 GiB wanted
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS[1:2], out)
+        self.assertEqual(out.count("free some disk or lower SESSION_DISK_GIB"), 2, out)
+
+    def test_unreadable_free_space_deletes_nothing_for_space(self):
+        # df answers the first look (short disk), then fails inside the cleanup
+        self.fill(self.IDS[:2])
+        self.free(200, 82)
+        (self.sim / "df_broken").touch()
+        code, out = self.start()
+        self.assertEqual(code, 0, out)
+        for host in self.dirs:
+            self.assertEqual(self.folders(host), self.IDS[:2], out)
+        self.assertEqual(out.count("cannot read the free space"), 2, out)
+        self.assertIn("only 36 GiB free", out)   # the last reading that worked, not 0
+        self.assertNotIn("syntax error", out)
+
+    def test_all_keeps_everything(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK_KEEP": "all"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_session_disk_disabled_skips_cleanup(self):
+        self.fill(self.IDS)
+        code, out = self.start({"SESSION_DISK": "0"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("session_cache_trim", (self.sim / "docker.log").read_text())
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_foreign_entries_are_left_alone(self):
+        self.fill(self.IDS[:3])
+        root = self.dirs["head"]
+        (root / "notes").mkdir()
+        (root / "00000000000000aa").mkdir()
+        (root / "00000000000000aa" / "mine.txt").write_text("not a rank folder")
+        (root / "00000000000000bb").symlink_to(self.home)
+        code, out = self.start({"SESSION_DISK_KEEP": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), [self.IDS[2], "0" * 14 + "aa", "0" * 14 + "bb", "notes"], out)
+        self.assertTrue((self.home / "model").is_dir())
+
+    def test_dry_run_and_running_server_delete_nothing(self):
+        self.fill(self.IDS)
+        code, out = self.start({"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.folders("head"), self.IDS)
+        self.stuck("w1")
+        for h in self.dirs:
+            self.containers(h, NAME)
+        code, out = self.start()
+        self.assertNotEqual(code, 0, out)
+        self.assertEqual(self.folders("w1"), self.IDS)
+
+    def test_settings(self):
+        for var, bad in [("SESSION_DISK_KEEP", "0"), ("SESSION_DISK_KEEP", "two"), ("SESSION_DISK_GIB", "80G")]:
+            with self.subTest(var=var, bad=bad):
+                self.containers("head", NAME)
+                code, out = self.start({var: bad})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(var, out)
+                self.assertEqual(self.left("head"), [NAME])
+class EngramX8Knobs(StartRestart):
+    def test_opt_in_reaches_both_ranks(self):
+        key = "TF_DSV41_ENGRAM_X8"
+        for env, value in [({}, None), ({key: "1"}, "1"), ({"ENGRAM_X8": "1"}, "1"),
+                           ({key: "1", "ENGRAM_X8": "0"}, "0")]:
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertEqual(code, 0, out)
+                self.assertEqual(out.count(key + "="), 0 if value is None else 2, out)
+                if value is not None:
+                    self.assertEqual(out.count(f"{key}={value}"), 2, out)
+    def test_bad_values_stop_before_the_running_pair_does(self):
+        for env, said in [({"ENGRAM_X8": "2"}, "ENGRAM_X8 must be 0 or 1, not 2"), ({"TF_DSV41_ENGRAM_X8": "yes"}, "ENGRAM_X8 must be 0 or 1, not yes"),
+                          ({"ENGRAM_X8": "1", "ENGRAM_WKV_FP8": "1"}, "set only one of them"), ({"TF_DSV41_ENGRAM_X8": "1", "TF_DSV41_ENGRAM_WKV_FP8": "1"}, "set only one of them")]:
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertIn(said, out)
+                self.assertNotIn("TF_DSV41_ENGRAM_X8=", out)
+        for env in ({"ENGRAM_WKV_FP8": "1"}, {"ENGRAM_X8": "0", "ENGRAM_WKV_FP8": "1"}, {"ENGRAM_X8": "1", "ENGRAM_WKV_FP8": "0"}):
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertEqual(code, 0, out)
+
+
+class SharedBf16PlanKnob(StartRestart):
+    def test_default_omits_shared_bf16_plan(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN", out)
+
+    def test_shared_bf16_plan_forwards_and_validates(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SHARED_BF16_PLAN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN=1", out)
+
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "TF_DSV41_PLAIN_BF16_SHARED_PLAN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertIn("TF_DSV41_PLAIN_BF16_SHARED_PLAN=1", out)
+
+        for bad in ("2", "yes"):
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "SHARED_BF16_PLAN": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
+            code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", "TF_DSV41_PLAIN_BF16_SHARED_PLAN": bad})
+            self.assertNotEqual(code, 0, out)
+            self.assertIn("SHARED_BF16_PLAN must be 0 or 1", out)
+
+
+class WarmindKnobs(StartRestart):
+    """ROCE_WFE, ROCE_WFE_SPIN, KV_FP4, and DROP_CACHES forward and validate cleanly."""
+
+    def test_defaults_omit_opt_in_knobs(self):
+        code, out = self.run_script(["start.sh"], {"DRY_RUN": "1"})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("TF_TP_ROCE_WFE=", out)
+        self.assertNotIn("TF_TP_ROCE_WFE_SPIN=", out)
+        self.assertNotIn("TF_DSV41_KV_FP4=", out)
+
+    def test_opt_in_knobs_forward_to_both_ranks(self):
+        code, out = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "ROCE_WFE": "1",
+            "ROCE_WFE_SPIN": "4096",
+            "KV_FP4": "1",
+            "DROP_CACHES": "0",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_TP_ROCE_WFE=1"), 2, out)
+        self.assertEqual(out.count("TF_TP_ROCE_WFE_SPIN=4096"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_KV_FP4=1"), 2, out)
+
+    def test_invalid_values_fail_before_launch(self):
+        for env, expected in (
+            ({"ROCE_WFE": "2"}, "ROCE_WFE must be 0 or 1"),
+            ({"TF_TP_ROCE_WFE": "yes"}, "ROCE_WFE must be 0 or 1"),
+            ({"ROCE_WFE_SPIN": "-5"}, "ROCE_WFE_SPIN must be a non-negative integer"),
+            ({"KV_FP4": "yes"}, "KV_FP4 must be 0 or 1"),
+            ({"TF_DSV41_KV_FP4": "2"}, "KV_FP4 must be 0 or 1"),
+            ({"DROP_CACHES": "always"}, "DROP_CACHES must be auto, 0, or 1"),
+        ):
+            with self.subTest(env=env):
+                code, out = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertNotEqual(code, 0, out)
+                self.assertIn(expected, out)
+
+    def test_engram_async_and_kv_pool_estimator(self):
+        code, out = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "ENGRAM_ASYNC": "1",
+            "ENGRAM_IO_LANES": "2",
+            "ENGRAM_IO_DEPTH": "1024",
+            "ENGRAM_TRACE": "1",
+            "KV_FP4": "1",
+            "POOL_TOKENS": "2359296",
+        })
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_ASYNC=1"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_IO_LANES=2"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_IO_DEPTH=1024"), 2, out)
+        self.assertEqual(out.count("TF_DSV41_ENGRAM_TRACE=1"), 2, out)
+        self.assertIn("fp4, ~2.83 GiB/rank", out)
+
+        code_w, out_w = self.run_script(["start.sh"], {
+            "DRY_RUN": "1",
+            "KV_FP4": "1",
+            "POOL_TOKENS": "3145728",
+        })
+        self.assertEqual(code_w, 0, out_w)
+        self.assertIn("may leave <5.0 GiB", out_w)
+
+        for env, expected in (
+            ({"ENGRAM_ASYNC": "2"}, "ENGRAM_ASYNC must be 0 or 1"),
+            ({"ENGRAM_IO_LANES": "9"}, "ENGRAM_IO_LANES must be 1 to 8"),
+            ({"ENGRAM_IO_DEPTH": "300"}, "ENGRAM_IO_DEPTH must be"),
+        ):
+            with self.subTest(env=env):
+                c2, o2 = self.run_script(["start.sh"], {"DRY_RUN": "1", **env})
+                self.assertNotEqual(c2, 0, o2)
+                self.assertIn(expected, o2)
+
+
+class BusKnobs(StartRestart):
+    """BUS_PIECES and BUS_LEAD_US forward their TF_DSV41_ settings to both containers when set; unset sends nothing; a wrong value stops the start."""
+
+    def test_unset_set_wrong_and_both_containers(self):
+        run = {"PREPARE": "0", "DRY_RUN": "1", "VISION": "0"}
+        for name, on, bad_values in [
+            ("BUS_PIECES", "4", ("65", "-1", "on", "4 ")),
+            ("BUS_LEAD_US", "18", ("64", "-1", "1.5")),
+        ]:
+            engine = f"TF_DSV41_{name}"
+            for extra, want in [
+                ({}, []),
+                ({name: ""}, []),
+                ({name: on}, [f"{engine}={on}"]),
+                ({engine: on}, [f"{engine}={on}"]),
+                ({engine: on, name: "0"}, [f"{engine}=0"]),
+            ]:
+                with self.subTest(extra=extra):
+                    code, out = self.bash('dsv41_engine_env E\nprintf "%s\\n" "${E[@]}"', extra)
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual([x for x in out.splitlines() if x.startswith(engine + "=")], want)
+            code, out = self.run_script(["start.sh"], {**run, name: on})
+            self.assertEqual(code, 0, out)
+            self.assertEqual(out.count(f"{engine}={on}"), 2, out)
+            for bad in bad_values:
+                with self.subTest(name=name, bad=bad):
+                    code, out = self.run_script(["start.sh"], {**run, name: bad})
+                    self.assertNotEqual(code, 0, out)
+                    self.assertIn(f"{name} must be", out)
 
 
 if __name__ == "__main__":

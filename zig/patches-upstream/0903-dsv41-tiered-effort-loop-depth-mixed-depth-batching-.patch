@@ -1,37 +1,3 @@
-From 433b55460c3f9246d7b8ffe2bf7ac9c7cb02fe85 Mon Sep 17 00:00:00 2001
-From: unpopulist <321953342+unpopulist@users.noreply.github.com>
-Date: Wed, 30 Dec 2026 13:18:20 -0600
-Subject: [PATCH 903/904] dsv41: tiered effort loop depth, mixed-depth
- batching, per-depth calib, and per-tier expert_topp (0903, rebased on Mia
- v1.6.1+0136)
-
----
- zig/src/core/engine_request.zig               |   6 +-
- zig/src/core/lane_stream.zig                  |   4 +-
- zig/src/core/lanes/stream.zig                 |  37 ++++--
- zig/src/families/deepseek_v41/batch.zig       |   4 +-
- .../families/deepseek_v41/batch_target.zig    | 123 +++++++++++-------
- zig/src/families/deepseek_v41/block.zig       |  12 +-
- .../families/deepseek_v41/block_prefill.zig   |   5 +-
- zig/src/families/deepseek_v41/cuda_model.zig  |  26 +++-
- zig/src/families/deepseek_v41/draft/depth.zig | 110 +++++++++++++++-
- zig/src/families/deepseek_v41/draft/iface.zig |  12 +-
- .../deepseek_v41/draft/lane_steps.zig         |   2 +-
- zig/src/families/deepseek_v41/draft/lanes.zig |  79 +++++++----
- .../families/deepseek_v41/draft/policy.zig    |   7 +
- .../deepseek_v41/env_validate_test.zig        |   2 +-
- zig/src/families/deepseek_v41/forward.zig     |  31 ++++-
- .../families/deepseek_v41/forward_follow.zig  |  29 ++++-
- .../families/deepseek_v41/forward_glue.zig    |   3 +-
- .../families/deepseek_v41/forward_graph.zig   |   6 +-
- zig/src/families/deepseek_v41/graphs.zig      |   3 +-
- .../families/deepseek_v41/loop_runtime.zig    |  47 +++++--
- .../families/deepseek_v41/serve_engine.zig    |  72 +++++++---
- zig/src/families/deepseek_v41/target.zig      |   9 +-
- zig/src/platform/environment_dsv41_rules.zig  |   4 +
- zig/src/server/chat.zig                       | 116 ++++++++++++++---
- 24 files changed, 586 insertions(+), 163 deletions(-)
-
 diff --git a/zig/src/core/engine_request.zig b/zig/src/core/engine_request.zig
 index be26019c..2984520f 100644
 --- a/zig/src/core/engine_request.zig
@@ -50,10 +16,10 @@ index be26019c..2984520f 100644
      decide: ?u32 = null,
      /// The model as shipped: no learned neuron acts on its rows, no prompt state is kept or reused (a lesson's writer).
 diff --git a/zig/src/core/lane_stream.zig b/zig/src/core/lane_stream.zig
-index b2df7c5a..9200160c 100644
+index 0c42713b..7d2b7457 100644
 --- a/zig/src/core/lane_stream.zig
 +++ b/zig/src/core/lane_stream.zig
-@@ -121,7 +121,9 @@ pub fn open(h: *LaneHost, job: *Job) bool {
+@@ -122,7 +122,9 @@ pub fn open(h: *LaneHost, job: *Job) bool {
          .prompt_logprobs = r.prompt_logprobs,
          .loop_guard = r.loop_guard,
          .loop_stop = r.loop_stop,
@@ -313,10 +279,10 @@ index a2fac0cc..f40447fc 100644
      }
  }
 diff --git a/zig/src/families/deepseek_v41/block.zig b/zig/src/families/deepseek_v41/block.zig
-index 809ca359..ce60d25f 100644
+index 6642520e..c4a78023 100644
 --- a/zig/src/families/deepseek_v41/block.zig
 +++ b/zig/src/families/deepseek_v41/block.zig
-@@ -153,8 +153,15 @@ pub const Options = struct {
+@@ -178,8 +178,15 @@ pub const Options = struct {
      loop_core_end: u32 = 36,
      loop_coda_end: u32 = 38,
      loop_cd_omega: f32 = 0.0,
@@ -332,7 +298,7 @@ index 809ca359..ce60d25f 100644
      /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
      pub fn holdsDeferred(o: Options, rows: i64) bool {
          return o.mhc_defer_hold and (o.mhc_defer_hold_rows == 0 or rows <= o.mhc_defer_hold_rows);
-@@ -806,7 +813,8 @@ pub const Emitter = struct {
+@@ -864,7 +871,8 @@ pub const Emitter = struct {
          const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ e.n, 4 });
          const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ e.n, 4 });
          try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
@@ -342,7 +308,7 @@ index 809ca359..ce60d25f 100644
          const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ e.n, 4 * D }) else null;
          // 3. Recurrent core passes 0 .. loop_depth - 1
          for (0..e.o.loop_depth) |p| {
-@@ -835,7 +843,7 @@ pub const Emitter = struct {
+@@ -893,7 +901,7 @@ pub const Emitter = struct {
          }
          e.loop_pass = 0;
          if (cd_ref) |cr| {
@@ -352,10 +318,10 @@ index 809ca359..ce60d25f 100644
          // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
          for (layers[cend..], 0..) |L, k| {
 diff --git a/zig/src/families/deepseek_v41/block_prefill.zig b/zig/src/families/deepseek_v41/block_prefill.zig
-index 488fb91c..bacce528 100644
+index 65986bfd..d1fa87ce 100644
 --- a/zig/src/families/deepseek_v41/block_prefill.zig
 +++ b/zig/src/families/deepseek_v41/block_prefill.zig
-@@ -402,7 +402,8 @@ pub const Seg = struct {
+@@ -644,7 +644,8 @@ pub const Seg = struct {
              const anchor_pre = try e.buf("w.loop.anchor_pre", .{}, .f32, &.{ n, 4 });
              const pre_cur = try e.buf("w.c{d}.pre", .{e.coef}, .f32, &.{ n, 4 });
              try e.glue("loop_save_anchor", &.{ try e.streams(), pre_cur, anchor_h, anchor_pre });
@@ -365,7 +331,7 @@ index 488fb91c..bacce528 100644
              const cd_ref: ?Arg = if (cd_pass != null) try e.buf("w.loop.cd_ref", .{}, .bf16, &.{ n, 4 * D }) else null;
              // 3. Recurrent core passes 0 .. loop_depth - 1
              for (0..e.o.loop_depth) |p| {
-@@ -432,7 +433,7 @@ pub const Seg = struct {
+@@ -674,7 +675,7 @@ pub const Seg = struct {
              }
              e.loop_pass = 0;
              if (cd_ref) |cr| {
@@ -375,10 +341,10 @@ index 488fb91c..bacce528 100644
              // 4. Coda layers (L >= core_end; LoRA active on L < loop_coda_end)
              for (layers[cend..], 0..) |L, k| {
 diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
-index ad776eec..bcbc79f1 100644
+index 5166d81d..3080b21b 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -333,7 +333,24 @@ pub const Model = struct {
+@@ -360,7 +360,24 @@ pub const Model = struct {
          m.runner = .{ .gpa = gpa, .d = &m.driver, .stream = m.stream, .kernels = &m.kernels, .triton = &m.aot, .weights = &m.weights };
          // TF_DSV41_PROFILE=<file>: the served engine's eager windows and prefill segments timed, JSON written at close
          m.runner.prof = if (try @import("profile.zig").Profile.fromEnv(gpa, &m.driver)) |p| p.timer() else null;
@@ -404,17 +370,18 @@ index ad776eec..bcbc79f1 100644
          // Optional DSpark block width override (TF_DSV41_DSPARK_WIDTH: 1..cfg.dspark_block, 0 = checkpoint default)
          if (try @import("sys").environment.read(?u32, "TF_DSV41_DSPARK_WIDTH", null)) |dw| {
              if (dw >= 1 and dw <= m.cfg.dspark_block) {
-@@ -343,7 +360,8 @@ pub const Model = struct {
+@@ -370,8 +387,9 @@ pub const Model = struct {
          }
          // TF_DSV41_R1=1, or the eight separate R1 knobs (the knob reader's r1)
          const r1 = try @import("serve_knobs.zig").r1(&@import("serve_knobs.zig").env);
 -        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8 }, &m.runner, comm);
 +        m.f = fwd.Forward.init(gpa, &m.cfg, &m.widths, .{ .world = world, .rank = m.tcfg.rank, .expert_topp = plan_topp, .r1 = r1, .taps = o.drafts, .front_stage = o.front_stage, .engram_wkv_shard = engram_wkv_shard, .engram_wkv_fp8 = engram_wkv_fp8 }, &m.runner, comm);
+         m.f.swap = m.session.swap;
 +        m.f.tier_expert_topp = tier_topp;
          try @import("engine_hooks.zig").open(&m.f); // the forward's later-layer hooks and prefill state
          cuda_stage.configureForward(&m.f, backbone, o);
          // the rope tables cover the limit + a prefill segment (the assets' rope.bin)
-@@ -362,8 +380,11 @@ pub const Model = struct {
+@@ -390,8 +408,11 @@ pub const Model = struct {
              m.f.opts.loop_core_end = rt.core_end;
              m.f.opts.loop_coda_end = rt.coda_end;
              m.f.opts.loop_cd_omega = loop_env.cd_omega;
@@ -423,10 +390,10 @@ index ad776eec..bcbc79f1 100644
          }
 +        const boot_tier: u8 = if (m.f.base_loop_depth >= 3) 3 else m.f.base_loop_depth;
 +        m.f.active_topp_slot = m.f.canonicalToppSlot(boot_tier);
-         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
-         m.slots = try slots_mod.countFromEnv();
-         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
-@@ -395,6 +416,7 @@ pub const Model = struct {
+         const l2pf_on = (try l2pf_mod.settings(m.f.opts)).mode != .off;
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, l2pf_on, try ex_stacks.enabled(), try forms_inplace.enabled());
+         bus.configure(l2pf_on);
+@@ -425,6 +446,7 @@ pub const Model = struct {
          if (o.own_prefill) try m.f.planPrefill(&bp, @intCast(m.f.opts.prefill_rows));
          const rows_cap = try batch.capFromEnv();
          if (m.slots > 1) try batch.Batch.plan(&m.f, &bp, m.slots, rows_cap);
@@ -435,10 +402,10 @@ index ad776eec..bcbc79f1 100644
          const slot_drafts = o.drafts and m.slots > 1 and (try dspark_rows.enabled());
          const group = if (slot_drafts) try dspark_rows.groupFromEnv(m.cfg.dspark_block) else 1;
 diff --git a/zig/src/families/deepseek_v41/draft/depth.zig b/zig/src/families/deepseek_v41/draft/depth.zig
-index 31b518f4..92bb4ba3 100644
+index 6a1098c8..d30afe76 100644
 --- a/zig/src/families/deepseek_v41/draft/depth.zig
 +++ b/zig/src/families/deepseek_v41/draft/depth.zig
-@@ -92,6 +92,7 @@ const First = struct { pos: usize = 0, token: u32, p: f64, m: f64 = -1.0 };
+@@ -188,6 +188,7 @@ pub const StopModel = struct {
  
  pub const Slot = struct {
      rounds: Ring = .{},
@@ -446,7 +413,7 @@ index 31b518f4..92bb4ba3 100644
      used: [slot_rows]f64 = undefined, // this window's confidences
      used_margin: [slot_rows]f64 = @splat(-1.0), // coupled-Gumbel margins for this window
      used_len: usize = 0,
-@@ -136,6 +137,10 @@ pub const Depth = struct {
+@@ -238,6 +239,10 @@ pub const Depth = struct {
      gpa: Allocator,
      set: Settings,
      costs: Costs,
@@ -457,7 +424,7 @@ index 31b518f4..92bb4ba3 100644
      cal: calib.Calibration,
      sampled_cal: ?calib.Calibration = null, // active when set.sampled_cal is true (T>0 streams)
      stats: calib.Stats,
-@@ -174,13 +179,75 @@ pub const Depth = struct {
+@@ -285,13 +290,75 @@ pub const Depth = struct {
      }
  
      pub fn deinit(d: *Depth) void {
@@ -534,9 +501,9 @@ index 31b518f4..92bb4ba3 100644
      /// Active calibration table for this regime (sampled_cal when split mode is on and T>0, else cal).
      pub fn calFor(d: *Depth, is_sampled: bool) *calib.Calibration {
          if (is_sampled) if (d.sampled_cal) |*sc| return sc;
-@@ -886,3 +953,44 @@ test "generalized bonus counterfactual teaches omitted pos k>=1 only on full-pre
-     try std.testing.expect(d.calForConst(true).kept[1] == 1.0);
-     try std.testing.expect(d.calForConst(true).prob[1] == 0.10);
+@@ -1093,3 +1160,44 @@ test "StopModel parseJson and identity recovery on q_base" {
+     try std.testing.expectApproxEqAbs(@as(f64, 0.63), sm.predict(0, &conf, &marg, &qema, 0.63, 1.0, 20, 1.0), 1e-9);
+     try std.testing.expectApproxEqAbs(@as(f64, 0.42), sm.predict(2, &conf, &marg, &qema, 0.42, 0.7, 0, 0.95), 1e-9);
  }
 +
 +test "installDepthCosts swaps T=1..3 verify tables in place and resets slot rate ring on depth gearshift" {
@@ -580,7 +547,7 @@ index 31b518f4..92bb4ba3 100644
 +    try std.testing.expectApproxEqAbs(@as(f64, 14.0), costs_ptr.windowMs(1), 1e-6);
 +}
 diff --git a/zig/src/families/deepseek_v41/draft/iface.zig b/zig/src/families/deepseek_v41/draft/iface.zig
-index f77a19bb..2a900638 100644
+index fa4ee624..e2d35ed6 100644
 --- a/zig/src/families/deepseek_v41/draft/iface.zig
 +++ b/zig/src/families/deepseek_v41/draft/iface.zig
 @@ -28,6 +28,8 @@ pub const Segment = struct {
@@ -631,10 +598,10 @@ index 35bd197a..12d5b25a 100644
          try x.target.piece(st.slot, ids, st.len, end, false);
          st.len = end;
 diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
-index bd57d94e..8431cb8c 100644
+index a537227c..53d701a9 100644
 --- a/zig/src/families/deepseek_v41/draft/lanes.zig
 +++ b/zig/src/families/deepseek_v41/draft/lanes.zig
-@@ -203,7 +203,7 @@ pub const Lanes = struct {
+@@ -205,7 +205,7 @@ pub const Lanes = struct {
          try x.target.setKey(slot, s.key);
          try x.target.firstMask(slot, try first_mask.take(x, st, s));
          try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes, .cancel = s.cancel_check });
@@ -643,7 +610,7 @@ index bd57d94e..8431cb8c 100644
          st.first = if (s.logprobs) |k| try x.target.scoredPrompt(slot, ids, s.sampling, ids.len, k, &st.first_row, false) else try x.target.prefill(slot, ids, s.sampling, ids.len);
          s.cached = @intCast(x.target.resumedRows(slot));
          if (x.target.lastMiss(slot)) |m| s.cache_why = iface.Target.missWhy(m);
-@@ -242,7 +242,7 @@ pub const Lanes = struct {
+@@ -244,7 +244,7 @@ pub const Lanes = struct {
          if (s.images.len > 0) try x.target.setImages(slot, s.images);
          try x.target.setKey(slot, s.key);
          try x.target.setMarks(slot, .{ .starts = s.message_starts, .shared = s.shared_prefixes });
@@ -652,7 +619,7 @@ index bd57d94e..8431cb8c 100644
          const b = try x.target.begin(slot, s.prompt());
          try x.streams.put(x.gpa, s, st);
          x.by_slot[slot] = st;
-@@ -253,7 +253,7 @@ pub const Lanes = struct {
+@@ -255,7 +255,7 @@ pub const Lanes = struct {
          const x = self(ptr);
          const st = try x.get(s);
          try x.settle();
@@ -661,7 +628,7 @@ index bd57d94e..8431cb8c 100644
          return x.target.piece(st.slot, s.prompt(), start, end, save);
      }
  
-@@ -264,21 +264,22 @@ pub const Lanes = struct {
+@@ -266,21 +266,22 @@ pub const Lanes = struct {
          if (list.len == 0) return;
          var ps: [16]iface.Target.Piece = undefined;
          if (list.len > ps.len) return error.TooManySlots;
@@ -688,7 +655,7 @@ index bd57d94e..8431cb8c 100644
          for (list, ps[0..list.len]) |p, *q| {
              const st = try x.get(p.stream);
              q.* = .{ .slot = st.slot, .ids = p.stream.prompt(), .start = p.start, .end = p.end, .save = p.save };
-@@ -293,21 +294,22 @@ pub const Lanes = struct {
+@@ -295,21 +296,22 @@ pub const Lanes = struct {
          if (streams.len == 0) return;
          var fs: [16]iface.Target.Final = undefined;
          if (streams.len > fs.len) return error.TooManySlots;
@@ -715,7 +682,7 @@ index bd57d94e..8431cb8c 100644
          for (streams, fs[0..streams.len]) |s, *q| q.* = .{ .slot = (try x.get(s)).slot, .ids = s.prompt() };
          return x.target.runReplays(fs[0..streams.len]);
      }
-@@ -319,7 +321,7 @@ pub const Lanes = struct {
+@@ -321,7 +323,7 @@ pub const Lanes = struct {
          try x.settle();
          const ids = s.prompt();
          try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
@@ -724,7 +691,7 @@ index bd57d94e..8431cb8c 100644
          const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
          return x.finished(st, ids, pick);
      }
-@@ -331,7 +333,7 @@ pub const Lanes = struct {
+@@ -333,7 +335,7 @@ pub const Lanes = struct {
          try x.settle();
          const ids = s.prompt();
          try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
@@ -733,7 +700,7 @@ index bd57d94e..8431cb8c 100644
          if (try x.target.tail(st.slot, ids, s.sampling, ids.len)) |first_| {
              try x.finished(st, ids, first_);
              return false;
-@@ -378,8 +380,10 @@ pub const Lanes = struct {
+@@ -382,8 +384,10 @@ pub const Lanes = struct {
          if (x.spec) |*sp| sp.clear(); // an undrafted window: no speculation
          var choice: [1]u32 = undefined;
          var out = [_][]u32{&choice};
@@ -746,7 +713,7 @@ index bd57d94e..8431cb8c 100644
          st.base = st.len;
          st.len += 1;
          try x.ingest(st, st.base, &.{0});
-@@ -420,17 +424,38 @@ pub const Lanes = struct {
+@@ -424,17 +428,38 @@ pub const Lanes = struct {
                  }
                  if (any_emc) seg_emc = emc_arr;
              }
@@ -793,7 +760,7 @@ index bd57d94e..8431cb8c 100644
          try x.target.window(segs, choices);
          for (windows) |w| {
              const st = try x.get(w.stream);
-@@ -472,6 +497,9 @@ pub const Lanes = struct {
+@@ -476,6 +501,9 @@ pub const Lanes = struct {
          }
          if (n_elig == 0) return;
          if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
@@ -803,7 +770,7 @@ index bd57d94e..8431cb8c 100644
              const block_u32: u32 = @intCast(x.opts.shape.block);
              const max_wg: u32 = @max(1, 16 / block_u32);
              const common_w = x.policy.depth.chooseDraftWidth(slot_ids[0..n_elig], sm_flags[0..n_elig], @intCast(x.opts.depth.narrow_width), block_u32, max_wg);
-@@ -621,6 +649,11 @@ pub const Lanes = struct {
+@@ -626,6 +654,11 @@ pub const Lanes = struct {
          const took = if (x.spec) |*sp| sp.take(asks[0..n], props) else false;
          if (!took) {
              if (x.opts.depth.narrow_width > 0 or x.opts.depth.w2_on or x.opts.depth.w1_on or x.opts.depth.force_w > 0) {
@@ -816,10 +783,10 @@ index bd57d94e..8431cb8c 100644
                  var sm_flags: [16]bool = undefined;
                  const nn = @min(n, 16);
 diff --git a/zig/src/families/deepseek_v41/draft/policy.zig b/zig/src/families/deepseek_v41/draft/policy.zig
-index 5e4f3ab2..baa2418a 100644
+index c79aae2e..908b5124 100644
 --- a/zig/src/families/deepseek_v41/draft/policy.zig
 +++ b/zig/src/families/deepseek_v41/draft/policy.zig
-@@ -83,13 +83,17 @@ pub const Policy = struct {
+@@ -103,13 +103,17 @@ pub const Policy = struct {
          var at: std.ArrayList(usize) = .empty; // the window of each ask
          var others: u64 = 0;
          var other_windows: usize = 0;
@@ -837,15 +804,15 @@ index 5e4f3ab2..baa2418a 100644
              const main = @min(st.?.n, w.rows - 1);
              const conf = try arena.dupe(f64, st.?.conf[0..main]);
              const margin = try arena.dupe(f64, st.?.margin[0..main]);
-@@ -97,6 +101,7 @@ pub const Policy = struct {
-             try asks.append(arena, .{ .slot = st.?.slot, .conf = conf, .margin = margin, .tokens = toks, .most = main, .first = st.?.held[0], .position = st.?.start, .sampled = streamSampled(w.stream.sampling) });
+@@ -130,6 +134,7 @@ pub const Policy = struct {
+             });
              try at.append(arena, i);
          }
 +        p.depth.selectLoopDepth(round_depth);
          if ((p.depth.set.plain_streams > 0 and windows.len >= p.depth.set.plain_streams) or p.depth.shouldBypass(windows.len)) {
              for (at.items) |i| out[i] = .{ .count = 0 };
              return;
-@@ -176,6 +181,8 @@ pub const Policy = struct {
+@@ -209,6 +214,8 @@ pub const Policy = struct {
          const p = self(ptr);
          const st = p.owner.state(c.stream) orelse return;
          defer st.shown_set = false;
@@ -855,23 +822,23 @@ index 5e4f3ab2..baa2418a 100644
          if (!st.shown_set or !c.drafted) {
              try p.depth.record(st.slot, c.rows, c.path.len, null);
 diff --git a/zig/src/families/deepseek_v41/env_validate_test.zig b/zig/src/families/deepseek_v41/env_validate_test.zig
-index 46b276a9..eb57f351 100644
+index c972bb26..7beb863e 100644
 --- a/zig/src/families/deepseek_v41/env_validate_test.zig
 +++ b/zig/src/families/deepseek_v41/env_validate_test.zig
 @@ -50,7 +50,7 @@ test "DeepSeek strict env: the shared table holds every runtime setting in its f
          try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.startsWith(u8, r.name, "TF_DS_LOOP_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
          counts[@backingInt(group(r))] += 1;
      };
--    try t.expectEqual([4]usize{ 133, 75, 45, 55 }, counts);
-+    try t.expectEqual([4]usize{ 134, 75, 49, 55 }, counts);
+-    try t.expectEqual([4]usize{ 156, 85, 49, 58 }, counts);
++    try t.expectEqual([4]usize{ 156, 85, 53, 58 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
  
 diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
-index 73bb55a3..277073b2 100644
+index 7012ed12..c0a1e604 100644
 --- a/zig/src/families/deepseek_v41/forward.zig
 +++ b/zig/src/families/deepseek_v41/forward.zig
-@@ -139,6 +139,9 @@ pub const Forward = struct {
+@@ -145,6 +145,9 @@ pub const Forward = struct {
      loop: ?*@import("loop_runtime.zig").Runtime = null,
      /// Configured recurrent-depth pass count when looping is active (1 when no adapter loaded).
      base_loop_depth: u8 = 1,
@@ -881,7 +848,7 @@ index 73bb55a3..277073b2 100644
      progress: ?*@import("round_progress.zig").Progress = null,
      grammar: ?Grammar = null, // structured output (grammar_gpu.zig): grammar masks applied to "w.logits" before a pick
      calib_marks: std.ArrayList(u64) = .empty, // TF_DSV41_CALIB=measure: a follower's clock at each op_calib_mark
-@@ -146,7 +149,33 @@ pub const Forward = struct {
+@@ -152,7 +155,33 @@ pub const Forward = struct {
      pub fn init(gpa: std.mem.Allocator, cfg: *const Config, widths: *const block.Widths, opts: block.Options, runner: *run.Runner, comm: tp.collective.Collective) Forward {
          var o = opts;
          o.format = cfg.format; // the projection bodies follow the checkpoint's storage (EXL3 or the release's)
@@ -917,10 +884,10 @@ index 73bb55a3..277073b2 100644
  
      pub fn upload(f: *Forward, destination: u64, bytes: []const u8) !void {
 diff --git a/zig/src/families/deepseek_v41/forward_follow.zig b/zig/src/families/deepseek_v41/forward_follow.zig
-index eb009384..02acaa6e 100644
+index 3dce5f00..8a337b48 100644
 --- a/zig/src/families/deepseek_v41/forward_follow.zig
 +++ b/zig/src/families/deepseek_v41/forward_follow.zig
-@@ -87,15 +87,24 @@ pub const op_grammar: i64 = 28;
+@@ -111,15 +111,24 @@ pub const op_grammar: i64 = 28;
  /// 64: [op] every rank syncs its device and reads its clock; 65: [op, n] samples all-gathered (ops 64-67: calib)
  pub const op_calib_mark: i64 = 64;
  pub const op_calib_gather: i64 = 65;
@@ -951,7 +918,7 @@ index eb009384..02acaa6e 100644
  }
  
  /// A timed run's start or end on every rank: the leader sends the mark, then this rank syncs and reads its clock.
-@@ -295,8 +304,14 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
+@@ -328,8 +337,14 @@ fn followOp(f: *Forward, msg: []const i64, ids: *std.ArrayList(u32), prompt: *st
              try f.followCalib(@intCast(msg[1]));
          },
          op_loop_depth => {
@@ -968,10 +935,10 @@ index eb009384..02acaa6e 100644
          op_stop => return true,
          op_sess_save => {
 diff --git a/zig/src/families/deepseek_v41/forward_glue.zig b/zig/src/families/deepseek_v41/forward_glue.zig
-index a2473a27..13962ff9 100644
+index 3e49cd06..a50754bd 100644
 --- a/zig/src/families/deepseek_v41/forward_glue.zig
 +++ b/zig/src/families/deepseek_v41/forward_glue.zig
-@@ -205,7 +205,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
+@@ -291,7 +291,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
          }
          if (std.mem.eql(u8, step, "loop_cd")) {
              const st = x[0].arg.t;
@@ -1131,7 +1098,7 @@ index 97b6e08e..fdcef935 100644
  
      /// Applies LoRA delta: Y[n, out_n] += (X[n, k] @ A[k, r]) @ B_scaled[r, out_n] using cuBLASLt BF16 Tensor Cores.
 diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
-index 5307accb..aae575d5 100644
+index 8fe1ecc7..f016a4c1 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
 @@ -115,22 +115,43 @@ pub const Served = struct {
@@ -1141,7 +1108,7 @@ index 5307accb..aae575d5 100644
 -        // draft pricing: the cached calibration and depth knobs (TF_DSV41_CALIB=measure: timed now, stored)
 +        // draft pricing: per-depth cached calibration and depth knobs (T=1..base_loop_depth; stored per depth in /cache/calib)
          const knobs = calib_env.Knobs.fromEnv();
--        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir) };
+-        const want: calib_env.Shape = .{ .slots = m.slots, .world = m.f.comm.world(), .dspark = m.pass != null, .context = @intCast(@min(context orelse m.f.opts.limit, m.f.opts.limit)), .id = calibConfigId(dir, @tagName(m.f.comm.kind())) };
 -        var cal = try calib_env.load(gpa, io, knobs, want, 64);
 -        defer if (cal.path) |p| gpa.free(p);
 -        if (cal.source == .measure) {
@@ -1165,7 +1132,7 @@ index 5307accb..aae575d5 100644
 +                .world = m.f.comm.world(),
 +                .dspark = m.pass != null,
 +                .context = calib_ctx,
-+                .id = calibConfigIdFor(dir, d_u8, &m.f),
++                .id = calibConfigIdFor(dir, @tagName(m.f.comm.kind()), d_u8, &m.f),
 +            };
 +            var cal = try calib_env.load(gpa, io, knobs, want_d, 64);
 +            defer if (cal.path) |p| gpa.free(p);
@@ -1203,46 +1170,58 @@ index 5307accb..aae575d5 100644
 +            entry.* = null;
 +        };
          s.arena = std.heap.ArenaAllocator.init(gpa);
-         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), 16, 15);
-         s.x.policy.depth.forward_rows = if (m.rows) |b| b.cap else 16;
-@@ -235,18 +262,29 @@ pub const Served = struct {
-         return s;
+         const win_max: u32 = lookup.copyMaxRows();
+         s.cfg = try lanes.Config.init(gpa, try s.x.model(s.arena.allocator(), 64), win_max, win_max - 1);
+@@ -248,8 +275,16 @@ pub const Served = struct {
      }
  
--    fn calibConfigId(dir: []const u8) u64 {
-+    fn calibConfigIdFor(dir: []const u8, loop_depth: u8, f: *const @import("forward.zig").Forward) u64 {
+     pub fn calibConfigIdWith(dir: []const u8, comm_backend: []const u8, get_env: *const fn ([:0]const u8) ?[]const u8) u64 {
++        return calibConfigIdFull(dir, comm_backend, 1, null, get_env);
++    }
++
++    fn calibConfigIdFor(dir: []const u8, comm_backend: []const u8, loop_depth: u8, f: *const @import("forward.zig").Forward) u64 {
++        return calibConfigIdFull(dir, comm_backend, loop_depth, f, processEnv);
++    }
++
++    fn calibConfigIdFull(dir: []const u8, comm_backend: []const u8, loop_depth: u8, f_opt: ?*const @import("forward.zig").Forward, get_env: *const fn ([:0]const u8) ?[]const u8) u64 {
          var h = std.crypto.hash.sha2.Sha256.init(.{});
--        h.update("dsv41-calib-v13-p0070\x00");
-+        h.update("dsv41-calib-v14-loopdepth\x00");
+-        h.update("dsv41-calib-v14-comm\x00");
++        h.update("dsv41-calib-v14-comm-loopdepth\x00");
          h.update(dir);
-         h.update("\x00buckets=");
-         for (@import("rowtab.zig").buckets) |b| {
+         h.update("\x00comm=");
+         h.update(comm_backend);
+@@ -258,9 +293,24 @@ pub const Served = struct {
              var tmp: [16]u8 = undefined;
              h.update(std.fmt.bufPrint(&tmp, "{d},", .{b}) catch "");
          }
-+        var lbuf: [128]u8 = undefined;
-+        const tier_idx: usize = @min(@as(usize, loop_depth), 3);
-+        const eff_topp = f.tier_expert_topp[tier_idx];
-+        var o_copy = f.opts;
-+        o_copy.loop_depth = loop_depth;
-+        const eff_omega = o_copy.effectiveLoopCdOmega();
-+        h.update(std.fmt.bufPrint(&lbuf, "\x00loop_depth={d}\x00cd_omega={d:.4}\x00", .{ loop_depth, eff_omega }) catch "");
-+        if (loop_depth > 1) {
-+            h.update(std.fmt.bufPrint(&lbuf, "core={d}..{d},coda={d}\x00", .{ f.opts.loop_core_start, f.opts.loop_core_end, f.opts.loop_coda_end }) catch "");
+-        h.update("\x00");
++        if (f_opt) |f| {
++            var lbuf: [128]u8 = undefined;
++            const tier_idx: usize = @min(@as(usize, loop_depth), 3);
++            const eff_topp = f.tier_expert_topp[tier_idx];
++            var o_copy = f.opts;
++            o_copy.loop_depth = loop_depth;
++            const eff_omega = o_copy.effectiveLoopCdOmega();
++            h.update(std.fmt.bufPrint(&lbuf, "\x00loop_depth={d}\x00cd_omega={d:.4}\x00", .{ loop_depth, eff_omega }) catch "");
++            if (loop_depth > 1) {
++                h.update(std.fmt.bufPrint(&lbuf, "core={d}..{d},coda={d}\x00", .{ f.opts.loop_core_start, f.opts.loop_core_end, f.opts.loop_coda_end }) catch "");
++            }
++            h.update("eff_expert_topp=");
++            if (eff_topp) |tpv| h.update(std.fmt.bufPrint(&lbuf, "{d:.6}", .{tpv}) catch "");
++            h.update("\x00");
++        } else {
++            h.update("\x00");
 +        }
-+        h.update("eff_expert_topp=");
-+        if (eff_topp) |tpv| h.update(std.fmt.bufPrint(&lbuf, "{d:.6}", .{tpv}) catch "");
-         h.update("\x00");
          const keys = [_][:0]const u8{
 -            "TF_DSV41_EXPERT_TOPP",
              "TF_DSV41_DS_EXPERT_TOPP",
              "TF_DSV41_DS_EXPERT_TOPP_MODE",
              "TF_DSV41_X3LD_EPI",
 diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
-index ef697362..1004c54e 100644
+index 003d3b80..0f3c0c5c 100644
 --- a/zig/src/families/deepseek_v41/target.zig
 +++ b/zig/src/families/deepseek_v41/target.zig
-@@ -135,10 +135,10 @@ pub const GpuTarget = struct {
+@@ -137,10 +137,10 @@ pub const GpuTarget = struct {
          return .{ .ptr = t, .vtable = &vtable };
      }
  
@@ -1256,7 +1235,7 @@ index ef697362..1004c54e 100644
      }
  
      fn setImages(p: *anyopaque, slot: u32, images: []const lanes.stream.Image) anyerror!void {
-@@ -667,6 +667,9 @@ pub const GpuTarget = struct {
+@@ -704,6 +704,9 @@ pub const GpuTarget = struct {
          }
          if (s.start != t.f.slot.pos) return error.NotAChain;
          if (s.tokens.len > t.max_rows) return error.WindowRows;
@@ -1267,10 +1246,10 @@ index ef697362..1004c54e 100644
          try t.stage(try gg.segmentRows(&masked, &.{s}));
          try t.f.window(s.tokens);
 diff --git a/zig/src/platform/environment_dsv41_rules.zig b/zig/src/platform/environment_dsv41_rules.zig
-index cf39097e..d51a4339 100644
+index c35eb733..1f4c1610 100644
 --- a/zig/src/platform/environment_dsv41_rules.zig
 +++ b/zig/src/platform/environment_dsv41_rules.zig
-@@ -132,6 +132,10 @@ pub const rules = [_]Rule{
+@@ -165,6 +165,10 @@ pub const rules = [_]Rule{
      .{ .name = "TF_DSV41_GRAPH_FLOOR_GIB", .scope = .dsv41, .kind = .real, .forms = "a finite GiB amount of at least 0" },
      .{ .name = "TF_DSV41_GRAPH_COST_MIB", .scope = .dsv41, .kind = .real, .forms = "a finite MiB amount of at least 0" },
      .{ .name = "TF_DSV41_EXPERT_TOPP", .scope = .dsv41, .kind = .signed_real, .forms = "a finite number" },
@@ -1282,7 +1261,7 @@ index cf39097e..d51a4339 100644
      .{ .name = "TF_DSV41_DS_EXPERT_TOPP_MODE", .scope = .dsv41, .kind = .u32, .min = 1, .max = 4, .forms = "1=final layer anchor-protected, 2=final layer all, 3=all layers anchor-protected, 4=all layers all" },
      .{ .name = "TF_DSV41_PREFILL_SHARE", .scope = .dsv41, .kind = .positive_real, .trim = " ", .max = 1, .forms = "a finite share greater than 0 and at most 1" },
 diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
-index e4bde42f..69bd8948 100644
+index 61811b72..572636b6 100644
 --- a/zig/src/server/chat.zig
 +++ b/zig/src/server/chat.zig
 @@ -388,14 +388,25 @@ test "effortBudget and resolveThinkingBudget: zero inherits effort/global defaul
@@ -1430,7 +1409,7 @@ index e4bde42f..69bd8948 100644
      else
          salt;
      if (effective_salt != 0) request.cache_key = try @import("cache_salt.zig").key(srv, cx, request.cacheKey(), effective_salt);
-@@ -572,7 +646,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
+@@ -578,7 +652,7 @@ pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Pre
              if (budget > 0) request.think_budget = budget;
              request.think_close = srv.think_close;
              request.think_end = srv.think_close_end;
@@ -1439,6 +1418,3 @@ index e4bde42f..69bd8948 100644
              request.think_end = srv.think_close_end;
          }
          @import("tool_think.zig").apply(&request, srv.config.tool_think_close and srv.info.capability(.thinking_budget) and (fields_mod.flag(f, "tool_call_required") orelse false), srv.think_close, srv.think_close_end);
--- 
-2.43.0
-

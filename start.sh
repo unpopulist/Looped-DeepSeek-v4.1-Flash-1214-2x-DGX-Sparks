@@ -23,6 +23,9 @@ esac
 DRY=0; [[ "${DRY_RUN:-0}" == 1 ]] && DRY=1
 [[ "$VISION" =~ ^[01]$ ]] || die "VISION must be 0 or 1"
 [[ "$SESSION_DISK" =~ ^[01]$ ]] || die "SESSION_DISK must be 0 or 1, not $SESSION_DISK"
+[[ -z "$SESSION_ASYNC" || "$SESSION_ASYNC" =~ ^[01]$ ]] || die "SESSION_ASYNC must be 0 or 1, not $SESSION_ASYNC"
+check_nonneg_finite_gib SESSION_DISK_FLOOR_GIB "$SESSION_DISK_FLOOR_GIB"
+[[ -z "$PREFILL_OWE_ALONE" || "$PREFILL_OWE_ALONE" =~ ^[01]$ ]] || die "PREFILL_OWE_ALONE must be 0 or 1, not $PREFILL_OWE_ALONE"
 [[ "$ENGINE_MALLOC_TUNING" =~ ^[01]$ ]] || die "ENGINE_MALLOC_TUNING must be 0 or 1"
 [[ "$ENGINE_NCCL_TRIM" =~ ^[01]$ ]] || die "ENGINE_NCCL_TRIM must be 0 or 1"
 [[ "$VISION_CONTAINER" != "$CONTAINER_NAME" ]] || die "VISION_CONTAINER must differ from CONTAINER_NAME"
@@ -320,12 +323,29 @@ done
 [[ -z "$PREFILL_SHARE" || "$PREFILL_SHARE" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "PREFILL_SHARE must be a decimal above 0 and at most 1 (for example 0.65), not $PREFILL_SHARE"
 [[ -z "$LOOKUP_MAX_ROWS" || "$LOOKUP_MAX_ROWS" =~ ^([2-9]|1[0-6])$ ]] || die "LOOKUP_MAX_ROWS must be an integer from 2 to 16, not $LOOKUP_MAX_ROWS"
 check_runtime_memory_knobs
+check_session_disk_knobs
 check_prepared_knobs
+check_bus_knobs
+check_prompt_split_knobs
+# Rank 0 reads the draft cost table from its /cache mount. Check it before stopping a live pair.
+if [[ -n "$CALIB_FILE" && "${CALIB,,}" != measure && "${CALIB,,}" != default ]]; then
+  [[ "$CALIB_FILE" == /cache/* && "$CALIB_FILE/" != */../* && "$CALIB_FILE" != *[[:cntrl:]]* ]] || \
+    die "CALIB_FILE must be a container path under /cache/"
+  if (( ! DRY )); then
+    table="$RUNTIME_CACHE_DIR/${CALIB_FILE#/cache/}"
+    [[ -f "$table" && -r "$table" && -s "$table" ]] || die "CALIB_FILE needs a readable, non-empty file on the head at $table"
+  fi
+fi
 for v in THINKING_BUDGET_LOW THINKING_BUDGET_MEDIUM; do
   [[ "${!v}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && (( ${!v} <= 4294967295 )) || die "$v must be an integer from 0 to 4294967295, not ${!v}"
 done
 [[ -z "$REASONING_EFFORT" || "$REASONING_EFFORT" =~ ^(low|medium|high|xhigh|max)$ ]] || die "REASONING_EFFORT must be low, medium, high, xhigh or max"
 [[ "$TOOL_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_GRAMMAR must be 0 or 1, not $TOOL_GRAMMAR"
+[[ "$LOOP_GUARD" =~ ^[01]$ ]] || die "LOOP_GUARD must be 0 or 1, not $LOOP_GUARD"
+[[ "$LOOP_GUARD_STOP" =~ ^[01]$ ]] || die "LOOP_GUARD_STOP must be 0 or 1, not $LOOP_GUARD_STOP"
+[[ "$LOOP_GUARD_STOP" != 1 || "$LOOP_GUARD" == 1 ]] || die "LOOP_GUARD_STOP=1 requires LOOP_GUARD=1"
+[[ "$TOOL_NONE_GRAMMAR" =~ ^[01]$ ]] || die "TOOL_NONE_GRAMMAR must be 0 or 1, not $TOOL_NONE_GRAMMAR"
+[[ "$TOOL_NAME_ALIAS" =~ ^[01]$ ]] || die "TOOL_NAME_ALIAS must be 0 or 1, not $TOOL_NAME_ALIAS"
 [[ -z "$TEMPERATURE" || "$TEMPERATURE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "TEMPERATURE must be a non-negative number, not $TEMPERATURE"
 [[ -z "$TOP_P" || "$TOP_P" =~ ^(0\.[0-9]*[1-9][0-9]*|1(\.0+)?)$ ]] || die "TOP_P must be a decimal above 0 and at most 1, not $TOP_P"
 [[ -z "$TOP_K" || "$TOP_K" =~ ^(0|[1-9][0-9]{0,6})$ ]] || die "TOP_K must be a non-negative integer, not $TOP_K"
@@ -337,7 +357,26 @@ done
 [[ "$IMAGES_MODE" != native || "$OWN_PREFILL" != 0 ]] || die "IMAGES_MODE=native requires OWN_PREFILL=1"
 [[ -z "${ROCE_EXT_VERBS:-}" || "$ROCE_EXT_VERBS" =~ ^(0|1)$ ]] || die "ROCE_EXT_VERBS must be 0 or 1, not $ROCE_EXT_VERBS"
 [[ -z "${ROCE_INLINE:-}" || "$ROCE_INLINE" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "ROCE_INLINE must be a non-negative integer, not $ROCE_INLINE"
+roce_wfe="${ROCE_WFE:-${TF_TP_ROCE_WFE:-}}"
+[[ -z "$roce_wfe" || "$roce_wfe" =~ ^(0|1)$ ]] || die "ROCE_WFE must be 0 or 1, not $roce_wfe"
+roce_wfe_spin="${ROCE_WFE_SPIN:-${TF_TP_ROCE_WFE_SPIN:-}}"
+[[ -z "$roce_wfe_spin" || "$roce_wfe_spin" =~ ^(0|[1-9][0-9]{0,8})$ ]] || die "ROCE_WFE_SPIN must be a non-negative integer, not $roce_wfe_spin"
+kv_fp4="${KV_FP4:-${TF_DSV41_KV_FP4:-}}"
+[[ -z "$kv_fp4" || "$kv_fp4" =~ ^(0|1)$ ]] || die "KV_FP4 must be 0 or 1, not $kv_fp4"
+engram_async="${ENGRAM_ASYNC:-${TF_DSV41_ENGRAM_ASYNC:-}}"
+[[ -z "$engram_async" || "$engram_async" =~ ^(0|1)$ ]] || die "ENGRAM_ASYNC must be 0 or 1, not $engram_async"
+engram_trace="${ENGRAM_TRACE:-${TF_DSV41_ENGRAM_TRACE:-}}"
+[[ -z "$engram_trace" || "$engram_trace" =~ ^(0|1)$ ]] || die "ENGRAM_TRACE must be 0 or 1, not $engram_trace"
+engram_lanes="${ENGRAM_IO_LANES:-${TF_DSV41_ENGRAM_IO_LANES:-}}"
+[[ -z "$engram_lanes" || "$engram_lanes" =~ ^[1-8]$ ]] || die "ENGRAM_IO_LANES must be 1 to 8, not $engram_lanes"
+engram_depth="${ENGRAM_IO_DEPTH:-${TF_DSV41_ENGRAM_IO_DEPTH:-}}"
+[[ -z "$engram_depth" || "$engram_depth" =~ ^(128|256|512|1024|2048|4096)$ ]] || die "ENGRAM_IO_DEPTH must be 128, 256, 512, 1024, 2048, or 4096, not $engram_depth"
+[[ "$DROP_CACHES" =~ ^(auto|0|1)$ ]] || die "DROP_CACHES must be auto, 0, or 1, not $DROP_CACHES"
 [[ -z "${L2PF_SKIP_IX:-}" || "$L2PF_SKIP_IX" =~ ^(0|1)$ ]] || die "L2PF_SKIP_IX must be 0 or 1, not $L2PF_SKIP_IX"
+engram_x8="${ENGRAM_X8:-${TF_DSV41_ENGRAM_X8:-0}}"
+[[ "$engram_x8" =~ ^(0|1)$ ]] || die "ENGRAM_X8 must be 0 or 1, not $engram_x8"
+[[ "$engram_x8" == 0 || "${ENGRAM_WKV_FP8:-${TF_DSV41_ENGRAM_WKV_FP8:-0}}" == 0 ]] || die "ENGRAM_X8=1 needs the 16-bit matrices that ENGRAM_WKV_FP8=1 replaces; set only one of them"
+[[ -z "${SHARED_BF16_PLAN:-}" || "$SHARED_BF16_PLAN" =~ ^(0|1)$ ]] || die "SHARED_BF16_PLAN must be 0 or 1, not $SHARED_BF16_PLAN"
 nccl_extra_collect
 check_workers
 need_workers
@@ -351,6 +390,7 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "${THINKING_BUDGET_LOW:-0}" == 0 ]] || SERVE+=(--thinking-budget-low "$THINKING_BUDGET_LOW")
 [[ "${THINKING_BUDGET_MEDIUM:-0}" == 0 ]] || SERVE+=(--thinking-budget-medium "$THINKING_BUDGET_MEDIUM")
 [[ "$LOOP_GUARD" != 1 ]] || SERVE+=(--loop-guard)
+[[ "$LOOP_GUARD_STOP" != 1 ]] || SERVE+=(--loop-guard-stop)
 [[ -z "$TEMPERATURE" ]] || SERVE+=(--temperature "$TEMPERATURE")
 [[ -z "$TOP_P" ]] || SERVE+=(--top-p "$TOP_P")
 [[ -z "$TOP_K" ]] || SERVE+=(--top-k "$TOP_K")
@@ -387,6 +427,19 @@ if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; th
   state=$(prepared_state) || die "cannot compute prepared_state"
   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
     die "requested configuration differs from running server; run ./start.sh restart"
+  # Both containers run while the engine still loads, e.g. after a start that was killed: report success only once it answers.
+  auth=()
+  if [[ "$API_KEY" == 1 ]]; then
+    # Never generate a key here: the running server would refuse it.
+    [[ -r "$API_KEY_FILE" ]] || die "cannot read $API_KEY_FILE, the running server's API key; restore it or run ./start.sh restart"
+    auth=(-H "@$(api_header_file)")
+  fi
+  start=$SECONDS
+  until curl -sf --max-time 5 "${auth[@]}" "$URL/v1/models" >/dev/null 2>&1; do
+    running_here && running_worker 1 || die "a rank exited before the server answered; run ./start.sh restart"
+    (( SECONDS - start < WAIT_TIMEOUT )) || die "both containers run but the server did not answer in ${WAIT_TIMEOUT}s (WAIT_TIMEOUT); run ./start.sh restart"
+    sleep 5
+  done
   log "$CONTAINER_NAME is already running on both Sparks (port $PORT). Use ./start.sh restart or ./stop.sh."
   exit 0
 fi
@@ -426,7 +479,13 @@ log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
 for r in 0 1; do
   log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
 done
-log "Memory guardrails: pool=$POOL_TOKENS tokens (context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / ws=${PF_WS_FLOOR_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} programs_max=${PROGRAMS_MAX}${DRAFT_GRAPHS_MAX:+ draft_graphs_max=$DRAFT_GRAPHS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+_kv_fmt="fp8"
+[[ "${KV_FP4:-${TF_DSV41_KV_FP4:-0}}" != 1 ]] || _kv_fmt="fp4"
+_kv_gib=$(kv_pool_gib)
+log "Memory guardrails: pool=$POOL_TOKENS tokens (${_kv_fmt}, ~${_kv_gib} GiB/rank, context=$CONTEXT, parallel=$PARALLEL), floors hard=${FLOOR_HARD_GIB} / ws=${PF_WS_FLOOR_GIB} / graph=${GRAPH_FLOOR_GIB} GiB, caches graphs_max=${GRAPHS_MAX} programs_max=${PROGRAMS_MAX}${DRAFT_GRAPHS_MAX:+ draft_graphs_max=$DRAFT_GRAPHS_MAX}, memguard=${MEMGUARD_GIB} GiB"
+if [[ "$_kv_fmt" == fp4 ]] && (( POOL_TOKENS > 2359296 )); then
+  warn "POOL_TOKENS=$POOL_TOKENS with KV_FP4=1 (~${_kv_gib} GiB/rank) may leave <5.0 GiB worst serving MemAvailable on rank 0; 2359296 (~2.83 GiB/rank, +50% KV) is the qualified GB10 profile."
+fi
 if (( _POOL_TOKENS_DEFAULTED && CONTEXT < 1048576 )); then
   _suggested_pool=$(( ((CONTEXT + 511) / 512) * 512 * PARALLEL ))
   warn "CONTEXT=$CONTEXT limits each stream, but the shared KV pool is still POOL_TOKENS=$POOL_TOKENS."
@@ -454,6 +513,7 @@ if (( ! DRY )); then
       die "only $g GiB memory available on $(worker_host 1), $MIN_AVAIL_GIB GiB needed (MIN_AVAIL_GIB=0 skips this check)"
     fi
   fi
+  session_cache_check
   memguard_start
 fi
 vision_resolve_auto
@@ -733,6 +793,44 @@ if [[ "$SPARK_ATTIC" != 0 ]]; then
     fi
   done
   unset _ahost _ares _astatus _amib _asize _aver
+fi
+
+gb10_prelaunch_mem_hygiene() {
+  local before after sw dropped=0
+  before=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  sw=$(cat /proc/sys/vm/swappiness 2>/dev/null || echo "?")
+  if [[ "$DROP_CACHES" != 0 ]]; then
+    sync 2>/dev/null || true
+    if [[ -w /proc/sys/vm/drop_caches ]]; then
+      if echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; then dropped=1; fi
+    elif command -v sudo >/dev/null 2>&1; then
+      if sudo -n sh -c 'echo 3 > /proc/sys/vm/drop_caches' 2>/dev/null; then dropped=1; fi
+    fi
+  fi
+  after=$(awk '/^MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo "?")
+  echo "$dropped $before $after $sw"
+}
+
+if (( ! DRY )) && [[ "$DROP_CACHES" != 0 ]]; then
+  for r in 0 1; do
+    if (( r == 0 )); then
+      _mhost="this node"
+      _mres=$(gb10_prelaunch_mem_hygiene 2>/dev/null) || _mres="0 ? ? ?"
+    else
+      _mhost="$(worker_host 1)"
+      _mres=$(worker 1 "$(declare -f gb10_prelaunch_mem_hygiene); DROP_CACHES=$(printf '%q' "$DROP_CACHES") gb10_prelaunch_mem_hygiene" 2>/dev/null) || _mres="0 ? ? ?"
+    fi
+    read -r _mdrop _mbef _maft _msw <<< "$_mres"
+    if [[ "$_mdrop" == 1 ]]; then
+      log "GB10 page-cache flush: rank $r ($_mhost): MemAvailable ${_mbef} -> ${_maft} MiB (swappiness=${_msw})"
+    elif [[ "$DROP_CACHES" == 1 ]]; then
+      warn "GB10 page-cache flush: rank $r ($_mhost) skipped (needs passwordless sudo for /proc/sys/vm/drop_caches; MemAvailable=${_maft} MiB, swappiness=${_msw})"
+    fi
+    if [[ "$_msw" =~ ^[0-9]+$ ]] && (( _msw > 10 )); then
+      warn "GB10 unified memory: rank $r ($_mhost) has vm.swappiness=$_msw (>10); set vm.swappiness=1 to prevent swap thrashing"
+    fi
+  done
+  unset _mhost _mres _mdrop _mbef _maft _msw
 fi
 
 step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
